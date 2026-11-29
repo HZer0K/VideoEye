@@ -26,17 +26,16 @@ std::string LowerExtension(const std::string& path);
 std::string FileStem(const std::string& path);
 std::string FileName(const std::string& path);
 
-// 两个路径是否指向同一个文件（两边都存在时用 equivalent，任一方不存在时
-// 按路径别名键比较，见下方 PathsAlias）。
+// 两个路径是否指向同一个文件（两边都存在时优先用 equivalent，否则按路径别名键比较）。
 bool SamePath(const std::string& a, const std::string& b);
 
 // ---- R01：路径别名 ----
 //
 // 旧实现只在两边都存在时用 equivalent，产物路径此时还不存在，.part 源文件
 // 与 final_path + ".part" 会被当成两个不同路径。现在 SamePath 直接委托
-// PathsAlias：任一方不存在时回退 PathAliasKey —— 把"绝对路径 + 父目录符号
-// 链接解析 + Windows 大小写折叠"做成稳定键，让尚不存在的产物也能和已存在
-// 的源文件比对。
+// PathsAlias：无法由 equivalent 证明是同一文件时回退 PathAliasKey —— 把
+// "绝对路径 + 父目录符号链接解析 + ASCII 大小写折叠"做成稳定键，让尚不存在
+// 的产物也能和已存在的源文件比对。
 std::string PathAliasKey(const std::string& path);
 bool PathsAlias(const std::string& a, const std::string& b);
 

@@ -138,13 +138,14 @@ public:
     }
 
     ~HttpTestServer() {
-        running_.store(false);
+        running_.store(false, std::memory_order_release);
+        // Loop() 会读取 listen_fd_；必须等线程退出后才能关闭或改写它。
+        if (thread_.joinable())
+            thread_.join();
         if (listen_fd_ != VIDEOEYE_TEST_INVALID_SOCKET) {
             videoeye_test_close_socket(listen_fd_);
             listen_fd_ = VIDEOEYE_TEST_INVALID_SOCKET;
         }
-        if (thread_.joinable())
-            thread_.join();
     }
 
     HttpTestServer(const HttpTestServer&) = delete;

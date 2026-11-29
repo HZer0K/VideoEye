@@ -68,6 +68,38 @@ std::vector<uint64_t> SampleOffsets(const videoeye::IsobmffTrack& track) {
     return offsets;
 }
 
+struct IdrPayload {
+    uint64_t offset = 0;
+    std::size_t size = 0;
+};
+
+bool FindFirstIdrPayload(const std::string& path, uint64_t sample_offset, uint32_t sample_size, IdrPayload& payload) {
+    std::ifstream in(path, std::ios::binary);
+    if (!in)
+        return false;
+    in.seekg(static_cast<std::streamoff>(sample_offset), std::ios::beg);
+    std::vector<uint8_t> sample(sample_size);
+    in.read(reinterpret_cast<char*>(sample.data()), static_cast<std::streamsize>(sample.size()));
+    if (in.gcount() != static_cast<std::streamsize>(sample.size()))
+        return false;
+
+    std::size_t pos = 0;
+    while (pos + 4 <= sample.size()) {
+        const uint32_t nal_size = (static_cast<uint32_t>(sample[pos]) << 24) |
+                                  (static_cast<uint32_t>(sample[pos + 1]) << 16) |
+                                  (static_cast<uint32_t>(sample[pos + 2]) << 8) | sample[pos + 3];
+        if (nal_size < 2 || nal_size > sample.size() - pos - 4)
+            return false;
+        if ((sample[pos + 4] & 0x1F) == 5) {
+            payload.offset = sample_offset + pos + 5;
+            payload.size = nal_size - 1;
+            return payload.size >= 64;
+        }
+        pos += 4 + nal_size;
+    }
+    return false;
+}
+
 const videoeye::IsobmffTrack* FirstVideoTrack(const videoeye::IsobmffFile& parsed) {
     for (const auto& track : parsed.tracks) {
         if (track.handler == "vide")
@@ -121,10 +153,13 @@ TEST(RepairTrialDecode, RejectsCorruptedIdrPayload) {
     const uint32_t first_size = video->stsz.default_size != 0
                                     ? video->stsz.default_size
                                     : (video->stsz.sizes.empty() ? 0u : video->stsz.sizes.front());
-    ASSERT_GT(first_size, 96u);
-    // 破坏 slice 载荷中部：4 字节长度前缀与 NAL 头**保持合法**（容器层与语法层
-    // 都看不出异常），只有真解码才知道解不出来。这是试解码唯一的价值所在。
-    ASSERT_TRUE(PatchBytes(media.path, offsets.front() + 64, 32, 0xFF));
+    IdrPayload idr;
+    ASSERT_TRUE(FindFirstIdrPayload(media.path, offsets.front(), first_size, idr))
+        << "无法定位首个样本内的 IDR VCL 载荷";
+    // 破坏 slice 载荷中部：4 字节长度前缀与 NAL 头保持合法，SPS/PPS 也不碰，
+    // 只有真解码才知道解不出来。固定样本偏移在本机可能命中参数集，是假样本。
+    const std::size_t patch_length = std::min<std::size_t>(32, idr.size - idr.size / 2);
+    ASSERT_TRUE(PatchBytes(media.path, idr.offset + idr.size / 2, patch_length, 0xFF));
 
     const RepairTrialDecodeResult result =
         TrialDecodeVideoAt(media.path, 0.0, RepairTrialDecodeOptions{}, nullptr, nullptr);

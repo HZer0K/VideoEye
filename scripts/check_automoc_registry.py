@@ -14,7 +14,8 @@ moc" 空壳 —— 空壳不做事，但每个都要跑一次 cmake_autogen 扫�
     前功尽弃，而且没有任何人看得见。
 
 第二个方向才是真危险：它不报错、不改行为、只是把优化一点点吃回去。所以这里
-把「名单 == 源码实况」钉成一道门，两个方向不一致都 sys.exit(1)。
+把「名单 == 源码实况」钉成一道门，两个方向不一致都 sys.exit(1)。调用处显式写了
+AUTOMOC 的目标由自己管理，既不要求登记，也不允许重复写进名单。
 
 判据（= CMake AUTOMOC 真实的扫描范围，不递归）
 ------------------------------------------------
@@ -61,7 +62,7 @@ def parse_registry(text):
 
 
 def parse_calls(text):
-    """解析 videoeye_add_test(...) 调用 -> [(目标名, [源文件 token...])]。
+    """解析 videoeye_add_test(...) 调用 -> [(目标名, [源文件 token...], 显式 AUTOMOC)]。
 
     按括号配对取调用体，不做缩进假设 —— 结束括号缩进与否都能吃。
     """
@@ -77,10 +78,13 @@ def parse_calls(text):
         body = text[i:j - 1]
         # 去掉行注释（测试目标上方的说明块里常出现 .cpp 字样）
         body = "\n".join(line.split("#")[0] for line in body.splitlines())
-        toks = [t for t in body.split() if t != "AUTOMOC"]
+        toks = body.split()
+        explicit_automoc = "AUTOMOC" in toks
+        toks = [t for t in toks if t != "AUTOMOC"]
         if not toks:
             continue
-        out.append((toks[0], [t for t in toks[1:] if t.endswith(SOURCE_EXT)]))
+        out.append((toks[0], [t for t in toks[1:] if t.endswith(SOURCE_EXT)],
+                    explicit_automoc))
     return out
 
 
@@ -127,8 +131,9 @@ def check():
         return None, None, 0
     search_dirs = [ROOT, TESTS_DIR]
     calls = parse_calls(text)
-    actual = {name for name, srcs in calls
-              if needs_moc([resolve(s) for s in srcs], search_dirs)}
+    actual = {name for name, srcs, explicit in calls
+              if not explicit and
+              needs_moc([resolve(s) for s in srcs], search_dirs)}
     return sorted(actual - registry), sorted(registry - actual), len(calls)
 
 
@@ -145,8 +150,9 @@ def main(argv=None):
     if "--fix" in argv:
         text = open(TESTS_CMAKE, encoding="utf-8").read()
         search_dirs = [ROOT, TESTS_DIR]
-        actual = sorted(name for name, srcs in parse_calls(text)
-                        if needs_moc([resolve(s) for s in srcs], search_dirs))
+        actual = sorted(name for name, srcs, explicit in parse_calls(text)
+                        if not explicit and
+                        needs_moc([resolve(s) for s in srcs], search_dirs))
         print("set(VIDEOEYE_TESTS_NEEDING_AUTOMOC")
         for name in actual:
             print("    " + name)
@@ -158,8 +164,8 @@ def main(argv=None):
             print("   [缺登记] %s —— 源码里有 Qt 元对象宏却没登记，链接会缺 vtable"
                   % name)
         for name in extra:
-            print("   [多登记] %s —— 源码里没有元对象宏，登记它只是白跑一次"
-                  " autogen + cl" % name)
+            print("   [多登记] %s —— 无需由名单管理（没有元对象宏，或已显式启用 AUTOMOC）"
+                  "，登记只会造成重复配置" % name)
         print("\n[退出码] 1 —— 用 scripts/check_automoc_registry.py --fix 生成名单")
         return 1
     print("OK: AUTOMOC 名单与源码一致 (登记 %d 个 / 测试目标 %d 个)"

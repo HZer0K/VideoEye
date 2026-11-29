@@ -256,6 +256,7 @@ void BuildSegments(model::StreamingPackageResult& out, model::DashRepresentation
 
     const double timescale = rep.timescale > 0 ? static_cast<double>(rep.timescale) : 0.0;
     const std::string rep_dir = BaseUrlDir(out.manifest_dir, rep.base_url);
+    mt::LocalFileSizeCache file_sizes;
     // 远端 BaseURL 的分片没有本地路径可算：硬拼一个出来只会拿去 stat，必然全部"缺失"。
     // 这里直接留空 resolved_path，外层按远端分片处理（见 ParseText 末尾的 out.remote）。
     const bool remote_base = mt::IsRemoteUri(rep.base_url);
@@ -372,18 +373,18 @@ void BuildSegments(model::StreamingPackageResult& out, model::DashRepresentation
         rep.init_resolved_path =
             remote_base ? std::string()
                         : mt::ResolveLocalUri(rep_dir, ExpandTemplate(rep.initialization_template, rep, 0, 0));
-        rep.init_exists = mt::FileSizeOf(rep.init_resolved_path, rep.init_file_size);
+        rep.init_exists = file_sizes.FileSizeOf(rep.init_resolved_path, rep.init_file_size, cancel);
     }
 
     double total = 0.0;
     size_t stat_count = 0;
     for (model::SegmentInfo& seg : rep.segments) {
-        // 每个分片都是一次磁盘 stat，和 HLS 的 MarkLocalFiles 同一个量级
+        // 分片元数据查询是纯 IO 大户，循环本身必须保留取消检查。
         if (ShouldCheckStreamingCancel(stat_count++) && IsStreamingCancelled(cancel)) {
             rep.truncated = true;
             break;
         }
-        seg.exists = mt::FileSizeOf(seg.resolved_path, seg.file_size_bytes);
+        seg.exists = file_sizes.FileSizeOf(seg.resolved_path, seg.file_size_bytes, cancel);
         total += seg.duration_seconds;
     }
     rep.total_duration_seconds = total;

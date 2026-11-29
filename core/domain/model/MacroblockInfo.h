@@ -93,6 +93,8 @@ constexpr int kVp8 = 139;
 constexpr int kVp9 = 167;
 constexpr int kHevc = 173;
 constexpr int kAv1 = 225;
+// FFmpeg 6 的 AV_CODEC_ID_AV1 为 226，FFmpeg 8 为 225；界面拿到的是运行时枚举值。
+constexpr int kAv1Ffmpeg6 = 226;
 
 inline bool IsHevc(int codec_id) {
     return codec_id == kHevc;
@@ -145,6 +147,7 @@ inline const char* DisplayName(int codec_id) {
     case kHevc:
         return "HEVC";
     case kAv1:
+    case kAv1Ffmpeg6:
         return "AV1";
     default:
         return "";

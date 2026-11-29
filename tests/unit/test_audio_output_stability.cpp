@@ -92,16 +92,22 @@ std::vector<uint8_t> MakeSourcePcm(size_t frames) {
 // 假后端: 不碰系统音频，只把「设备实际格式」回填给 Open()，并把拉取回调交给测试。
 class FakeBackend final : public AudioOutput::Backend {
 public:
+    struct State {
+        PcmFormat requested;
+        int open_count = 0;
+        int close_count = 0;
+    };
+
     FakeBackend(PcmFormat actual, AudioOutput::PullFn pull, int open_delay_ms = 0)
         : actual_(actual), pull_(std::move(pull)), open_delay_ms_(open_delay_ms) {
     }
 
     bool Open(const PcmFormat& requested, PcmFormat& actual) override {
-        requested_ = requested;
+        state_->requested = requested;
         if (open_delay_ms_ > 0)
             std::this_thread::sleep_for(std::chrono::milliseconds(open_delay_ms_));
         actual = actual_;
-        ++open_count_;
+        ++state_->open_count;
         return true;
     }
     void Start() override {
@@ -109,7 +115,7 @@ public:
     void Stop() override {
     }
     void Close() override {
-        ++close_count_;
+        ++state_->close_count;
     }
 
     size_t Pull(uint8_t* dst, size_t n) {
@@ -117,22 +123,23 @@ public:
     }
 
     const PcmFormat& requested() const {
-        return requested_;
+        return state_->requested;
     }
     int open_count() const {
-        return open_count_;
+        return state_->open_count;
     }
     int close_count() const {
-        return close_count_;
+        return state_->close_count;
+    }
+    const std::shared_ptr<State>& state() const {
+        return state_;
     }
 
 private:
     PcmFormat actual_;
     AudioOutput::PullFn pull_;
     int open_delay_ms_;
-    PcmFormat requested_;
-    int open_count_ = 0;
-    int close_count_ = 0;
+    std::shared_ptr<State> state_ = std::make_shared<State>();
 };
 
 // 工厂是进程级静态，用例结束必须复位，否则会污染其它测试 / 真实播放。
@@ -395,18 +402,18 @@ TEST(AudioOutputStabilityTest, DelayedAsyncOpenKeepsInitialPcm) {
 
 // 设备给了非法格式时必须放弃本次播放，而不是硬开一条出杂音的链路。
 TEST(AudioOutputStabilityTest, InvalidDeviceFormatIsRejected) {
-    FakeBackend* backend = nullptr;
+    std::shared_ptr<FakeBackend::State> state;
     BackendInjection injection([&](AudioOutput::PullFn pull) -> std::unique_ptr<AudioOutput::Backend> {
         auto b = std::make_unique<FakeBackend>(MakeFormat(0, 2, PcmSampleFormat::S16), std::move(pull));
-        backend = b.get();
+        state = b->state();
         return b;
     });
     AudioOutput output;
     EXPECT_FALSE(output.Open(kSrcRate, kSrcChannels));
     EXPECT_FALSE(output.IsOpen());
-    ASSERT_NE(nullptr, backend);
-    EXPECT_EQ(1, backend->open_count());
-    EXPECT_EQ(1, backend->close_count()) << "失败路径必须把后端关掉再释放";
+    ASSERT_NE(nullptr, state);
+    EXPECT_EQ(1, state->open_count);
+    EXPECT_EQ(1, state->close_count) << "失败路径必须把后端关掉再释放";
     EXPECT_EQ(0, output.GetConverterDelayFrames());
 }
 
@@ -427,15 +434,18 @@ TEST(AudioOutputStabilityTest, EmptyBackendFromFactoryFailsCleanly) {
 TEST(AudioOutputStabilityTest, StopClearsBacklogAndAllowsReopen) {
     const PcmFormat actual = MakeFormat(48000, 2, PcmSampleFormat::F32);
     FakeBackend* first = nullptr;
-    FakeBackend* second = nullptr;
+    std::shared_ptr<FakeBackend::State> first_state;
+    std::shared_ptr<FakeBackend::State> second_state;
     int created = 0;
     BackendInjection injection([&](AudioOutput::PullFn pull) -> std::unique_ptr<AudioOutput::Backend> {
         auto b = std::make_unique<FakeBackend>(actual, std::move(pull));
         ++created;
-        if (first == nullptr)
+        if (created == 1) {
             first = b.get();
-        else
-            second = b.get();
+            first_state = b->state();
+        } else {
+            second_state = b->state();
+        }
         return b;
     });
     AudioOutput output;
@@ -444,20 +454,20 @@ TEST(AudioOutputStabilityTest, StopClearsBacklogAndAllowsReopen) {
     output.Enqueue(pcm.data(), static_cast<int>(pcm.size()));
     std::vector<uint8_t> out(kDeviceFrames * FrameBytes(actual), 0);
     ASSERT_EQ(out.size(), first->Pull(out.data(), out.size()));
-    ASSERT_EQ(1, first->open_count());
+    ASSERT_EQ(1, first_state->open_count);
 
     output.Stop();
     EXPECT_EQ(0, output.GetConverterDelayFrames());
     EXPECT_EQ(0, output.GetBufferedMs(kSrcRate, kSrcChannels));
-    EXPECT_EQ(1, first->close_count());
+    EXPECT_EQ(1, first_state->close_count);
 
     ASSERT_TRUE(output.Open(kSrcRate, kSrcChannels)) << "Stop 之后必须能重新打开";
-    ASSERT_NE(nullptr, second);
+    ASSERT_NE(nullptr, second_state);
     // 不能比裸指针：first 指向的对象在 Stop() 里已经释放，分配器完全可以把新后端
     // 放在同一个地址上（实测会偶发，与产品质量无关）。真正要钉的是"重新打开走了
     // 一次新的后端创建"，所以数工厂调用次数。
     EXPECT_EQ(created, 2) << "重新打开必须新建一个后端，而不是复用已 Stop 的实例";
-    EXPECT_EQ(Src(), second->requested());
+    EXPECT_EQ(Src(), second_state->requested);
 }
 
 } // namespace

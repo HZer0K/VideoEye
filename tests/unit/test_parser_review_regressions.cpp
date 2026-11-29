@@ -26,6 +26,7 @@
 #include "core/media/container/IsobmffParser.h"
 #include "core/media/probe/FileProbe.h"
 #include "core/media/streaming/ManifestReader.h"
+#include "core/media/streaming/ManifestText.h"
 
 namespace {
 using namespace videoeye;
@@ -193,6 +194,34 @@ TEST_F(UnicodeFiles, ManifestSizeTextAndLineReadersOpenUtf8Paths) {
     EXPECT_EQ(manifest::ReadManifestLines(path.u8string(), {}, nullptr, lines), manifest::ManifestReadStatus::Ok);
     ASSERT_EQ(lines.size(), 2u);
     EXPECT_EQ(lines[1], "#EXT-X-ENDLIST");
+}
+
+TEST_F(UnicodeFiles, LocalFileSizeCacheFindsUnicodeFilesAfterSnapshot) {
+    const std::string contents = "segment-data";
+    const auto existing = Write(u8"\u5206\u7247.m4s", contents);
+    Write("Case.m4s", "case-data");
+    const auto missing = (directory_ / std::filesystem::u8path(u8"\u7f3a\u5931.m4s")).u8string();
+    manifest::LocalFileSizeCache cache;
+    int64_t size = -1;
+    for (int i = 0; i < 40; ++i) {
+        const auto path = (directory_ / ("missing-" + std::to_string(i) + ".m4s")).u8string();
+        ASSERT_FALSE(cache.FileSizeOf(path, size));
+    }
+    ASSERT_TRUE(cache.FileSizeOf(existing.u8string(), size));
+    EXPECT_EQ(size, static_cast<int64_t>(contents.size()));
+    EXPECT_FALSE(cache.FileSizeOf(missing, size));
+    EXPECT_EQ(size, 0);
+
+    const auto case_variant = (directory_ / "case.m4s").u8string();
+    int64_t direct_size = -1;
+    const bool direct_exists = manifest::FileSizeOf(case_variant, direct_size);
+    EXPECT_EQ(cache.FileSizeOf(case_variant, size), direct_exists);
+    if (direct_exists)
+        EXPECT_EQ(size, direct_size);
+
+    std::atomic<bool> cancel{true};
+    EXPECT_FALSE(cache.FileSizeOf(existing.u8string(), size, &cancel));
+    EXPECT_EQ(size, 0);
 }
 
 // 封面图在 FFmpeg 里就是一条一帧的 MJPEG 视频流：它既不该算"这个文件有视频"，

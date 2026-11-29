@@ -2040,7 +2040,6 @@ add_test(NAME FfmpegChangeGraphTests COMMAND test_ffmpeg_change_graph)
 videoeye_add_test(test_ffmpeg_change_graph_view
     unit/test_ffmpeg_change_graph_view.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/../ui/ffmpeg_panel/FfmpegChangeGraphView.cpp
-    AUTOMOC
 )
 target_link_libraries(test_ffmpeg_change_graph_view PRIVATE
     VideoEyeFfmpegTools

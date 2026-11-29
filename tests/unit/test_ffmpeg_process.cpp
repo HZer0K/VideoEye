@@ -12,6 +12,7 @@
 // （见 tests/CMakeLists.txt 里这个目标的注释）。
 
 #include <chrono>
+#include <csignal>
 #include <cstdlib>
 #include <functional>
 #include <iostream>
@@ -62,8 +63,14 @@ int RunChildMode(const std::string& mode, const std::vector<std::string>& rest) 
         }
         return 0;
     }
-    if (mode == "sleep") {
-        // 模拟"正在编码"的 ffmpeg: 期间不读 stdin，谁也劝不住
+    if (mode == "sleep" || mode == "sleep-ignore-term") {
+        // 模拟"正在编码"的 ffmpeg: 期间不读 stdin，谁也劝不住。
+        // stubborn 变体连 SIGTERM 也忽略，用于验证关窗路径最终会升级到强杀。
+#ifndef Q_OS_WIN
+        if (mode == "sleep-ignore-term") {
+            std::signal(SIGTERM, SIG_IGN);
+        }
+#endif
         const int ms = rest.empty() ? 1000 : std::stoi(rest.at(0));
         std::cout << "child:ready" << std::endl;
         std::cerr << "child:ready-err" << std::endl;
@@ -383,19 +390,38 @@ TEST(FfmpegProcessRunner, StopAndWaitBlocksUntilChildExits) {
     EXPECT_EQ(capture.result.stop_stage, ffmpeg::FfmpegStopStage::QuitSent);
 }
 
-TEST(FfmpegProcessRunner, StopAndWaitEscalatesForAChildThatIgnoresStdin) {
+TEST(FfmpegProcessRunner, StopAndWaitEscalatesForAChildThatIgnoresStdinAndTerminate) {
     SKIP_IF_NO_CHILD_PROCESS();
 
-    bool stopped = false;
-    const auto capture = RunToCompletion(
-        g_child_program, {QStringLiteral("--videoeye-child"), QStringLiteral("sleep"), QStringLiteral("5000")},
-        QString(), 9000, [&stopped](ffmpeg::FfmpegProcessRunner* runner) { stopped = runner->StopAndWait(200); });
+    ffmpeg::FfmpegProcessRunner runner;
+    RunCapture capture;
+    QObject::connect(&runner, &ffmpeg::FfmpegProcessRunner::OutputLine, [&capture](const QString& text, bool is_error) {
+        (is_error ? capture.err : capture.out).push_back(text);
+    });
+    QObject::connect(&runner, &ffmpeg::FfmpegProcessRunner::Finished,
+                     [&capture](const ffmpeg::FfmpegRunResult& result) {
+                         ++capture.finished_count;
+                         capture.result = result;
+                     });
+
+    ASSERT_TRUE(runner.Start(g_child_program, {QStringLiteral("--videoeye-child"), QStringLiteral("sleep-ignore-term"),
+                                               QStringLiteral("5000")}));
+    // 等子进程装好 SIGTERM 忽略器再停止，避免测试比子进程初始化更快。
+    ASSERT_TRUE(WaitForLine(capture, QStringLiteral("child:ready"), 3000));
+
+    const bool stopped = runner.StopAndWait(200);
+    QElapsedTimer timer;
+    timer.start();
+    while (capture.finished_count == 0 && timer.elapsed() < 3000) {
+        QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
 
     EXPECT_TRUE(stopped);
     ASSERT_EQ(capture.finished_count, 1);
     EXPECT_EQ(capture.result.status, ffmpeg::FfmpegRunStatus::Stopped);
     // 关窗路径也必须如实记下"没优雅收住"，否则界面会报"输出完整"
-    EXPECT_NE(capture.result.stop_stage, ffmpeg::FfmpegStopStage::QuitSent);
+    EXPECT_EQ(capture.result.stop_stage, ffmpeg::FfmpegStopStage::Killed);
     EXPECT_FALSE(capture.result.stopped_cleanly());
 }
 

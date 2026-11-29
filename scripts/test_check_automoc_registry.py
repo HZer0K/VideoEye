@@ -11,13 +11,14 @@ tests/CMakeLists.txt 里的 AUTOMOC 名单（VIDEOEYE_TESTS_NEEDING_AUTOMOC）�
     而且**没有任何报错**。这才是真危险的方向，所以 check_automoc_registry.py
     两个方向都要拦。
 
-这里钉死的是三件事：
+这里钉死的是四件事：
   1. 一致 -> 0，漏登记/多登记/名单变量消失 -> 1（退出码语义，不是返回值）；
   2. 判据是"目标列出的源文件本身"有元对象宏，**不递归 include** ——
      递归版会把名单从 9 个吹到 43 个（实测: test_chart_decimation.cpp
      经两层 include 摸到 MetricChartWidget.h 的 Q_OBJECT，但 CMake 生成的
      mocs_compilation.cpp 依旧是空壳）；
-  3. 注释里提到 Q_OBJECT 不算数。
+  3. 注释里提到 Q_OBJECT 不算数；
+  4. 显式 AUTOMOC 的目标不归名单管理，重复登记也要拦。
 
 全部走子进程，断言真实进程退出码。
 
@@ -71,6 +72,7 @@ def build_repo(registry, calls, files):
 def run(root, extra=None):
     env = dict(os.environ)
     env["VIDEOEYE_ROOT"] = root
+    env["PYTHONIOENCODING"] = "utf-8"
     return subprocess.run([PY, CHECK] + (extra or []),
                           capture_output=True, env=env)
 
@@ -117,7 +119,17 @@ case("登记了其实不需要 moc 的目标 -> 1",
      "videoeye_add_test(test_a unit/test_a.cpp)",
      {"tests/unit/test_a.cpp": PLAIN}, 1)
 
-print("== 4. 名单变量消失 -> 1 ==")
+print("== 4. 显式 AUTOMOC 的目标不归名单管理 ==")
+case("显式 AUTOMOC + Q_OBJECT + 空名单 -> 0",
+     [],
+     "videoeye_add_test(test_explicit AUTOMOC unit/test_explicit.cpp)",
+     {"tests/unit/test_explicit.cpp": WITH_OBJECT}, 0)
+case("显式 AUTOMOC 又写进名单 -> 1",
+     ["test_explicit"],
+     "videoeye_add_test(test_explicit AUTOMOC unit/test_explicit.cpp)",
+     {"tests/unit/test_explicit.cpp": WITH_OBJECT}, 1)
+
+print("== 5. 名单变量消失 -> 1 ==")
 root = tempfile.mkdtemp(prefix="automoc_registry_")
 os.makedirs(os.path.join(root, "tests", "unit"))
 open(os.path.join(root, "tests", "CMakeLists.txt"), "w", encoding="utf-8").write(
@@ -129,13 +141,13 @@ expect("VIDEOEYE_TESTS_NEEDING_AUTOMOC 消失 -> 1", proc.returncode == 1,
        "rc=%d" % proc.returncode)
 shutil.rmtree(root, ignore_errors=True)
 
-print("== 5. 注释里的 Q_OBJECT 不算数 ==")
+print("== 6. 注释里的 Q_OBJECT 不算数 ==")
 case("只在注释里提到 Q_OBJECT -> 0（不算需要 moc）",
      [],
      "videoeye_add_test(test_a unit/test_a.cpp)",
      {"tests/unit/test_a.cpp": MENTION_ONLY}, 0)
 
-print("== 6. 不递归 include（钉死判据，防退回递归版）==")
+print("== 7. 不递归 include（钉死判据，防退回递归版）==")
 # test_b.cpp -> include "ui/widgets/Plain.h" -> include "ui/widgets/Widget.h"
 # 只有最里层的 Widget.h 有 Q_OBJECT; CMake AUTOMOC 不会为它生成 moc
 case("两层 include 外的 Q_OBJECT 不算 -> 0",
@@ -145,26 +157,32 @@ case("两层 include 外的 Q_OBJECT 不算 -> 0",
       "ui/widgets/Plain.h": '#include "ui/widgets/Widget.h"\n',
       "ui/widgets/Widget.h": WITH_OBJECT}, 0)
 
-print("== 7. 同目录同名头算数 ==")
+print("== 8. 同目录同名头算数 ==")
 case("源文件同名 .h 含 Q_OBJECT -> 需要登记",
      ["test_c"],
      "videoeye_add_test(test_c unit/test_c.cpp)",
      {"tests/unit/test_c.cpp": '#include "test_c.h"\nint main() {}\n',
       "tests/unit/test_c.h": WITH_OBJECT}, 0)
 
-print("== 8. --fix 能吐出可用名单 ==")
-root = build_repo([], "videoeye_add_test(test_d unit/test_d.cpp)",
-                  {"tests/unit/test_d.cpp": WITH_OBJECT})
+print("== 9. --fix 能吐出可用名单，且排除显式 AUTOMOC ==")
+root = build_repo([], "videoeye_add_test(test_d unit/test_d.cpp)\n"
+                  "videoeye_add_test(test_explicit AUTOMOC unit/test_explicit.cpp)",
+                  {"tests/unit/test_d.cpp": WITH_OBJECT,
+                   "tests/unit/test_explicit.cpp": WITH_OBJECT})
 try:
     proc = run(root, ["--fix"])
     out = proc.stdout.decode("utf-8", "replace")
-    expect("--fix 退出码 0 且含 test_d",
-           proc.returncode == 0 and "test_d" in out, out[:200])
+    expect("--fix 退出码 0，含 test_d，不含 test_explicit",
+           proc.returncode == 0 and "test_d" in out and "test_explicit" not in out,
+           out[:200])
 finally:
     shutil.rmtree(root, ignore_errors=True)
 
-print("== 9. 真实仓库 -> 0 ==")
-proc = subprocess.run([PY, CHECK], capture_output=True, cwd=os.path.dirname(HERE))
+print("== 10. 真实仓库 -> 0 ==")
+env = dict(os.environ)
+env["PYTHONIOENCODING"] = "utf-8"
+proc = subprocess.run([PY, CHECK], capture_output=True, cwd=os.path.dirname(HERE),
+                      env=env)
 expect("本仓库现状 -> 0", proc.returncode == 0,
        (proc.stdout + proc.stderr).decode("utf-8", "replace")[:400])
 

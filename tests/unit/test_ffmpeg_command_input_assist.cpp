@@ -124,5 +124,5 @@ TEST(FfmpegCommandInputAssistTests, TabOpensCandidatesThenAcceptsThem) {
 
     // 再按一次 Tab：接受第一项（-crf），并补上分隔空格
     QApplication::sendEvent(edit, &tab);
-    EXPECT_EQ(QStringLiteral("ffmpeg -i in.mp4 -crf "), edit->text().toStdString());
+    EXPECT_EQ(QStringLiteral("ffmpeg -i in.mp4 -crf "), edit->text());
 }

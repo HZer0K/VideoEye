@@ -671,15 +671,15 @@ void LoadSubPlaylists(model::StreamingPackageResult& out, const HlsManifestOptio
 
 void MarkLocalFiles(model::StreamingPackageResult& out, const std::atomic<bool>* cancel) {
     for (model::MediaPlaylistInfo& pl : out.playlists) {
+        mt::LocalFileSizeCache file_sizes;
         if (IsStreamingCancelled(cancel))
             return;
         if (pl.has_init_section && !pl.init_resolved_path.empty()) {
-            pl.init_exists = mt::FileSizeOf(pl.init_resolved_path, pl.init_file_size);
+            pl.init_exists = file_sizes.FileSizeOf(pl.init_resolved_path, pl.init_file_size, cancel);
         }
         size_t stat_count = 0;
         for (model::SegmentInfo& seg : pl.segments) {
-            // 这条循环最多做 max_segments_per_playlist 次磁盘 stat（默认 5000 × 64 个播放列表），
-            // 是纯 IO 的耗时大户，必须在里面也留取消检查。
+            // 分片元数据查询是纯 IO 大户，取消检查不能只留在解析循环外面。
             if (ShouldCheckStreamingCancel(stat_count++) && IsStreamingCancelled(cancel))
                 return;
             if (seg.resolved_path.empty()) {
@@ -687,7 +687,7 @@ void MarkLocalFiles(model::StreamingPackageResult& out, const std::atomic<bool>*
                     out.remote = true;
                 continue;
             }
-            seg.exists = mt::FileSizeOf(seg.resolved_path, seg.file_size_bytes);
+            seg.exists = file_sizes.FileSizeOf(seg.resolved_path, seg.file_size_bytes, cancel);
         }
     }
 }

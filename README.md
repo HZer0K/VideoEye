@@ -1,4 +1,4 @@
-# VideoEye 2.0 - 现代化视频流分析软件
+# VideoEye - 现代化视频流分析软件
 
 [![License](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![C++](https://img.shields.io/badge/C%2B%2B-17-blue.svg)](https://isocpp.org/)
@@ -302,7 +302,7 @@ TSan 会报 Qt6 自身的数据竞争（Qt 不是 TSan-clean 的库），真红�
 | 测试可执行文件 | 191 |
 | ctest 用例组（gtest 可执行文件） | 191 |
 | python 脚本用例组（非 gtest） | 19 |
-| gtest 用例声明（含 `TEST` / `TEST_F` / `TEST_P`） | 2685 |
+| gtest 用例声明（含 `TEST` / `TEST_F` / `TEST_P`） | 2686 |
 
 启用测试且找到 Python 时，静态注册的 ctest 用例组共 **210 = 191 + 19**。
 这里统计源码中的测试声明，不代表本次已运行通过的数量；参数化测试运行时可能展开成多个用例。

@@ -9,11 +9,15 @@
 //
 // 依赖边界：只用 C++17 标准库 + core/domain 的路径转换，不碰 Qt / FFmpeg，纯逻辑可单测。
 
+#include <atomic>
 #include <cctype>
 #include <cstdint>
-#include <fstream>
+#include <filesystem>
+#include <limits>
 #include <map>
 #include <string>
+#include <system_error>
+#include <utility>
 #include <vector>
 
 #include "core/domain/io/Utf8Path.h"
@@ -155,15 +159,137 @@ inline bool FileSizeOf(const std::string& path, int64_t& size_out) {
     size_out = 0;
     if (path.empty())
         return false;
-    std::ifstream f(ToNativePath(path), std::ios::binary | std::ios::ate);
-    if (!f)
+    std::error_code ec;
+    const auto size = std::filesystem::file_size(ToNativePath(path), ec);
+    if (ec || size > static_cast<std::uintmax_t>(std::numeric_limits<int64_t>::max()))
         return false;
-    const std::streamoff sz = f.tellg();
-    if (sz < 0)
-        return false;
-    size_out = static_cast<int64_t>(sz);
+    size_out = static_cast<int64_t>(size);
     return true;
 }
+
+// Linux 同一目录批量查分片时复用目录快照，避免网络盘上逐路径 stat
+// 的放大开销；其他平台逐文件查询，快照不追踪解析期间的后续变化。
+class LocalFileSizeCache {
+public:
+    bool FileSizeOf(const std::string& path, int64_t& size_out, const std::atomic<bool>* cancel = nullptr) {
+        size_out = 0;
+        if (path.empty() || (cancel != nullptr && cancel->load()))
+            return false;
+#ifndef __linux__
+        return videoeye::manifest::FileSizeOf(path, size_out);
+#else
+        const auto native_path = ToNativePath(path);
+        if (native_path.empty())
+            return false;
+        std::string dir = ToUtf8String(native_path.parent_path());
+        if (dir.empty())
+            dir = ".";
+        const std::string key = std::move(dir);
+        auto found = snapshots_.find(key);
+        if (found == snapshots_.end()) {
+            if (snapshots_.size() >= kMaxCachedDirectories || cached_files_ >= kMaxCachedFiles)
+                return videoeye::manifest::FileSizeOf(path, size_out);
+            found = snapshots_.emplace(key, Snapshot{}).first;
+        }
+        auto& snapshot = found->second;
+        if (!snapshot.attempted && ++snapshot.queries < kSnapshotThreshold)
+            return videoeye::manifest::FileSizeOf(path, size_out);
+        if (!snapshot.loaded) {
+            if (!snapshot.attempted) {
+                LoadSnapshot(native_path.parent_path(), snapshot, kMaxCachedFiles - cached_files_, cancel);
+                cached_files_ += snapshot.files.size();
+            }
+            return videoeye::manifest::FileSizeOf(path, size_out);
+        }
+        const std::string name = ToUtf8String(native_path.filename());
+        const auto it = snapshot.files.find(name);
+        if (it != snapshot.files.end()) {
+            size_out = it->second;
+            return true;
+        }
+        for (unsigned char c : name) {
+            if (c >= 0x80)
+                return videoeye::manifest::FileSizeOf(path, size_out);
+        }
+        if (snapshot.folded_names.find(AsciiLower(name)) != snapshot.folded_names.end())
+            return videoeye::manifest::FileSizeOf(path, size_out);
+        return false;
+#endif
+    }
+
+private:
+    static constexpr unsigned kSnapshotThreshold = 32;
+    static constexpr size_t kMaxCachedDirectories = 64;
+    static constexpr size_t kMaxCachedFiles = 100000;
+    struct Snapshot {
+        unsigned queries = 0;
+        bool attempted = false;
+        bool loaded = false;
+        std::map<std::string, int64_t> files;
+        std::map<std::string, std::string> folded_names;
+    };
+
+    static std::string AsciiLower(std::string name) {
+        for (char& c : name) {
+            if (c >= 'A' && c <= 'Z')
+                c = static_cast<char>(c - 'A' + 'a');
+        }
+        return name;
+    }
+
+    static bool LoadSnapshot(const std::filesystem::path& dir, Snapshot& snapshot, size_t file_budget,
+                             const std::atomic<bool>* cancel) {
+        snapshot.attempted = true;
+        if (file_budget == 0 || (cancel != nullptr && cancel->load()))
+            return false;
+        std::error_code ec;
+        std::filesystem::directory_iterator it(dir.empty() ? std::filesystem::path(".") : dir, ec);
+        const std::filesystem::directory_iterator end;
+        size_t entries = 0;
+        while (!ec && it != end) {
+            if ((entries & 0xFFu) == 0 && cancel != nullptr && cancel->load()) {
+                snapshot.files.clear();
+                snapshot.folded_names.clear();
+                return false;
+            }
+            if (++entries > file_budget) {
+                snapshot.files.clear();
+                snapshot.folded_names.clear();
+                return false;
+            }
+            std::error_code status_ec;
+            const bool regular = it->is_regular_file(status_ec);
+            if (status_ec) {
+                snapshot.files.clear();
+                snapshot.folded_names.clear();
+                return false;
+            }
+            if (regular) {
+                std::error_code size_ec;
+                const auto size = it->file_size(size_ec);
+                if (size_ec || size > static_cast<std::uintmax_t>(std::numeric_limits<int64_t>::max())) {
+                    snapshot.files.clear();
+                    snapshot.folded_names.clear();
+                    return false;
+                }
+                const std::string name = ToUtf8String(it->path().filename());
+                const std::string folded = AsciiLower(name);
+                snapshot.files.emplace(name, static_cast<int64_t>(size));
+                snapshot.folded_names.emplace(std::move(folded), std::move(name));
+            }
+            it.increment(ec);
+        }
+        if (ec) {
+            snapshot.files.clear();
+            snapshot.folded_names.clear();
+        }
+        snapshot.loaded = !ec;
+        return snapshot.loaded;
+    }
+
+    std::map<std::string, Snapshot> snapshots_;
+    size_t cached_files_ = 0;
+};
 
 // 解析 KEY=VALUE 属性串（逗号分隔，值可用双引号包裹，引号内允许逗号）。
 // HLS: BANDWIDTH=1280000,RESOLUTION=1920x1080,CODECS="avc1.64001f,mp4a.40.2"

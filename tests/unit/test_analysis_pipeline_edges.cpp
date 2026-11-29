@@ -696,7 +696,6 @@ TEST(ColorHdrRealSampleTest, Hdr10PlusFullStaticMetadata) {
 // ---- 分析器层：完整性优先级替换（真实样本里占位 side data 并不总出现，得造数据钉住）----
 #include "core/analysis/quality/ColorHdrAnalyzer.h"
 extern "C" {
-#include <libavutil/buffer.h>
 #include <libavutil/dovi_meta.h>
 #include <libavutil/mastering_display_metadata.h>
 }
@@ -731,23 +730,15 @@ void AddFrameCll(AVFrame* frame, unsigned cll, unsigned fall) {
     AVContentLightMetadata data{};
     data.MaxCLL = cll;
     data.MaxFALL = fall;
-    AVBufferRef* buf = av_buffer_alloc(sizeof(data));
-    ASSERT_NE(buf, nullptr);
-    std::memcpy(buf->data, &data, sizeof(data));
-    ASSERT_NE(
-        av_frame_side_data_add(&frame->side_data, &frame->nb_side_data, AV_FRAME_DATA_CONTENT_LIGHT_LEVEL, &buf, 0),
-        nullptr);
-    av_buffer_unref(&buf); // 引用已转交 side data
+    auto* side = av_frame_new_side_data(frame, AV_FRAME_DATA_CONTENT_LIGHT_LEVEL, sizeof(data));
+    ASSERT_NE(side, nullptr);
+    std::memcpy(side->data, &data, sizeof(data));
 }
 
 void AddFrameMastering(AVFrame* frame, const AVMasteringDisplayMetadata& data) {
-    AVBufferRef* buf = av_buffer_alloc(sizeof(data));
-    ASSERT_NE(buf, nullptr);
-    std::memcpy(buf->data, &data, sizeof(data));
-    ASSERT_NE(av_frame_side_data_add(&frame->side_data, &frame->nb_side_data, AV_FRAME_DATA_MASTERING_DISPLAY_METADATA,
-                                     &buf, 0),
-              nullptr);
-    av_buffer_unref(&buf);
+    auto* side = av_frame_new_side_data(frame, AV_FRAME_DATA_MASTERING_DISPLAY_METADATA, sizeof(data));
+    ASSERT_NE(side, nullptr);
+    std::memcpy(side->data, &data, sizeof(data));
 }
 
 } // namespace

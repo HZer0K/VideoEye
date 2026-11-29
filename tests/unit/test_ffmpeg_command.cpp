@@ -12,6 +12,7 @@
 #include <gtest/gtest.h>
 
 #include <QCoreApplication>
+#include <QDir>
 #include <QFile>
 #include <QTemporaryDir>
 
@@ -810,18 +811,25 @@ TEST(FfmpegToolLocator, MissingToolIsReportedAsMissing) {
 }
 
 TEST(FfmpegToolLocator, FindsEachToolUnderItsOwnName) {
-    // 一个目录里只有 ffprobe.exe：找 ffprobe 要命中，找 ffmpeg 不能张冠李戴。
-    // Windows 上 IsExecutable 只按后缀认，所以这里用空文件就能造出"可执行程序"。
+    // 一个目录里只有 ffprobe：找 ffprobe 要命中，找 ffmpeg 不能张冠李戴。
+    // Windows 上 IsExecutable 只按后缀认；Unix 上需要给空文件补上可执行位。
     QTemporaryDir dir;
     ASSERT_TRUE(dir.isValid());
-    const QString probe_path = dir.filePath(QStringLiteral("ffprobe.exe"));
+#ifdef Q_OS_WIN
+    const QString probe_name = QStringLiteral("ffprobe.exe");
+#else
+    const QString probe_name = QStringLiteral("ffprobe");
+#endif
+    const QString probe_path = dir.filePath(probe_name);
     QFile probe_file(probe_path);
     ASSERT_TRUE(probe_file.open(QIODevice::WriteOnly));
     probe_file.close();
+#ifndef Q_OS_WIN
+    ASSERT_TRUE(probe_file.setPermissions(QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ExeOwner));
+#endif
 
     const QString found_probe = FfmpegToolLocator::FindInDirectory(dir.path(), FfmpegToolKind::Ffprobe);
-    EXPECT_FALSE(found_probe.isEmpty());
-    EXPECT_TRUE(found_probe.endsWith(QStringLiteral("ffprobe.exe"))) << found_probe.toStdString();
+    EXPECT_EQ(QDir::toNativeSeparators(probe_path), found_probe);
 
     // 默认重载找的是 ffmpeg —— 这个目录里没有它
     EXPECT_TRUE(FfmpegToolLocator::FindInDirectory(dir.path()).isEmpty());

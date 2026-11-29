@@ -172,6 +172,8 @@ TEST(MacroblockCodecTypeTests, ReportsWhichCodecsExportMotionVectors) {
 
     EXPECT_STREQ(DisplayName(AV_CODEC_ID_HEVC), "HEVC");
     EXPECT_STREQ(DisplayName(AV_CODEC_ID_AV1), "AV1");
+    EXPECT_STREQ(DisplayName(videoeye::CodecType::kAv1), "AV1");
+    EXPECT_STREQ(DisplayName(videoeye::CodecType::kAv1Ffmpeg6), "AV1");
     EXPECT_STREQ(DisplayName(9999), "");
 }
 

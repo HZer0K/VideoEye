@@ -234,8 +234,11 @@ RepairTrialDecodeResult TrialDecodeVideoAt(const std::string& path, double at_se
 
     for (AVPacket* packet : packets) {
         rc = avcodec_send_packet(ctx, packet);
-        if (rc < 0 && rc != AVERROR(EAGAIN))
+        if (rc < 0 && rc != AVERROR(EAGAIN)) {
+            if (result.error.empty())
+                result.error = "提交解码包失败: " + AvErrorText(rc);
             break;
+        }
         for (;;) {
             const int recv = avcodec_receive_frame(ctx, frame);
             if (recv == AVERROR(EAGAIN) || recv == AVERROR_EOF)
@@ -252,7 +255,9 @@ RepairTrialDecodeResult TrialDecodeVideoAt(const std::string& path, double at_se
         }
     }
     // 冲刷尾部：B 帧重排时最后几帧要 flush 才出来。
-    avcodec_send_packet(ctx, nullptr);
+    rc = avcodec_send_packet(ctx, nullptr);
+    if (rc < 0 && rc != AVERROR(EAGAIN) && result.error.empty())
+        result.error = "冲刷解码器失败: " + AvErrorText(rc);
     for (;;) {
         const int recv = avcodec_receive_frame(ctx, frame);
         if (recv < 0)
@@ -268,7 +273,7 @@ RepairTrialDecodeResult TrialDecodeVideoAt(const std::string& path, double at_se
     else if (result.corrupt_frames > 0)
         result.error = "解出 " + std::to_string(result.frames_decoded) + " 帧，其中 " +
                        std::to_string(result.corrupt_frames) + " 帧带损坏标记";
-    result.ok = result.frames_decoded > 0 && result.corrupt_frames == 0;
+    result.ok = result.frames_decoded > 0 && result.corrupt_frames == 0 && result.error.empty();
     if (result.ok) {
         result.evidence = "从 " + std::to_string(result.first_packet_seconds) + " s 起试解码 " +
                           std::to_string(result.video_packets) + " 个包，解出 " +

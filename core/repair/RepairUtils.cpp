@@ -109,9 +109,10 @@ std::string FormatHex64(uint64_t value) {
 }
 
 // 把路径折成"文件系统身份键"：绝对化 + 解析已存在部分的符号链接 +
-// Windows 大小写折叠。产物路径此刻通常不存在，weakly_canonical 仍能把它的
+// ASCII 大小写折叠。产物路径此刻通常不存在，weakly_canonical 仍能把它的
 // 父目录解析到真实位置，于是 "out/x.mp4.part" 和别名目录下的同一个文件
-// 不会漏判。
+// 不会漏判。大小写在所有平台统一折叠，避免可移植产物在大小写敏感文件系统上
+// 绕过冲突检查。
 std::string PathAliasKey(const std::string& path) {
     if (path.empty())
         return {};
@@ -129,11 +130,8 @@ std::string PathAliasKey(const std::string& path) {
     if (!ec)
         p = resolved;
     std::string key = p.u8string();
-#if defined(_WIN32)
-    // Windows 文件系统默认大小写不敏感。只折 ASCII，避免破坏 UTF-8 多字节序列。
     std::transform(key.begin(), key.end(), key.begin(),
                    [](unsigned char c) { return static_cast<char>(c >= 'A' && c <= 'Z' ? c + ('a' - 'A') : c); });
-#endif
     return key;
 }
 
@@ -144,11 +142,12 @@ bool PathsAlias(const std::string& a, const std::string& b) {
     std::error_code ec_b;
     const std::filesystem::path na = ToNativePath(a);
     const std::filesystem::path nb = ToNativePath(b);
-    // 两边都存在时用 equivalent：能抓到硬链接 / 符号链接 / 大小写别名。
+    // 两边都存在时优先用 equivalent：能抓到硬链接 / 符号链接 / 大小写别名。
+    // 大小写敏感文件系统会如实返回 false，仍需回退到保守的归一化比较。
     if (std::filesystem::exists(na, ec_a) && std::filesystem::exists(nb, ec_b)) {
         std::error_code eq_ec;
-        const bool equivalent = std::filesystem::equivalent(na, nb, eq_ec);
-        return !eq_ec && equivalent;
+        if (std::filesystem::equivalent(na, nb, eq_ec) && !eq_ec)
+            return true;
     }
     return PathAliasKey(a) == PathAliasKey(b);
 }

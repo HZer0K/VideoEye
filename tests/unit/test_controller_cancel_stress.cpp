@@ -135,7 +135,10 @@ TEST(ControllerCancelStress, RepeatedCancelSettlesExactlyOnce) {
     for (int i = 0; i < 20; ++i)
         controller.Cancel();
 
-    ASSERT_TRUE(PumpUntil([&] { return sink.Saw(gen); }, kSettleLimitMs))
+    // AnalysisFailed 由工作线程先发，任务槽的 Canceled 终态要等宿主处理 WorkerExited
+    // 才写入；只等信号会在这个窗口里读到 Running，高负载下尤其容易复现。
+    ASSERT_TRUE(PumpUntil([&] { return sink.Saw(gen) && controller.terminal_state() != task::TaskState::Running; },
+                          kSettleLimitMs))
         << "连点取消后没有在预算内回到终态（gen=" << gen << "）";
     const auto settle_ms =
         std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - cancel_start).count();
