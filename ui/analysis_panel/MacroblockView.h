@@ -109,6 +109,8 @@ private:
     // 表格里选中的运动矢量行（-1 = 未选中）；只影响预览高亮，不参与统计
     int highlighted_row_ = -1;
     bool dirty_ = false;
+    // 上次绘制预览时标签的尺寸：resize 后按新尺寸重画，尺寸没变就不重复画
+    QSize viz_drawn_size_{-1, -1};
 
     // 运动强度历史（滚动窗口，约 10Hz × 10 分钟）与曲线坐标范围
     std::vector<MotionSample> motion_history_;

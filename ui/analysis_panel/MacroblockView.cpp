@@ -7,6 +7,7 @@
 #include <QEvent>
 #include <QFile>
 #include <QFileDialog>
+#include <QFontMetrics>
 #include <QGroupBox>
 #include <QHBoxLayout>
 #include <QHeaderView>
@@ -17,7 +18,9 @@
 #include <QPen>
 #include <QPixmap>
 #include <QRectF>
+#include <QResizeEvent>
 #include <QSignalBlocker>
+#include <QSizePolicy>
 #include <QSplitter>
 #include <QStringList>
 #include <QTextStream>
@@ -34,8 +37,14 @@ namespace {
 constexpr int kMaxMotionVectorRows = 500;       // 保证主线程不被大表填充拖慢
 constexpr int kMaxVizVectors = 1200;            // 预览最多绘制多少条箭头（超出按顺序等距抽样）
 constexpr std::size_t kMaxMotionSamples = 6000; // 约 10Hz × 10 分钟
-constexpr int kMaxVizWidth = 480;
-constexpr int kMaxVizHeight = 320;
+// 预览画布尺寸取「标签实际可用区」按画面比例内嵌，上限只防止超大窗口每帧分配几十 MB
+// （箭头密度不会因为画布更大而更清楚）。固定 480×320 的老做法在窄/矮布局里会被
+// QLabel 从右下角直接裁掉——图例（前向/后向）正画在底部，最先消失，看起来就是「图标不全」。
+constexpr int kMaxVizWidth = 960;
+constexpr int kMaxVizHeight = 640;
+constexpr int kMinVizWidth = 120;          // 比这更窄就只画箭头、放弃图例，而不是画到画布外
+constexpr int kMinVizHeightForLegend = 48; // 高度小于此值时图例会压住画面，跳过
+constexpr int kVizInset = 2;               // 让开样式表的 1px 边框，内容不贴边
 
 // 曲线绘图区：左侧留给纵轴刻度，右侧留一点余量；点击换算与绘制共用这套边距。
 constexpr int kChartLeftAxis = 34;
@@ -138,6 +147,11 @@ void MacroblockView::SetupUi() {
     viz_label_->setStyleSheet("background-color: #0D1117; border: 1px solid #30363D;");
     viz_label_->setWordWrap(true);
     viz_label_->setToolTip(tr("点击左侧「运动矢量列表」的某一行，可在预览中高亮对应的块与箭头"));
+    // QLabel 有 pixmap 时 sizeHint 就是 pixmap 尺寸：不忽略的话，按标签尺寸重绘会反过来
+    // 影响布局（改 pixmap -> 改 sizeHint -> 触发 resize -> 再重绘），形成抖动回环。
+    // 这里让尺寸完全由分割器决定，pixmap 只负责往里画。
+    viz_label_->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Ignored);
+    viz_label_->installEventFilter(this);
     viz_layout->addWidget(viz_label_);
 
     // 运动强度时间曲线: 放在预览下方，点击可定位
@@ -401,21 +415,33 @@ void MacroblockView::RedrawVisualization() {
         s.intra_count_available ? QString::number(s.intra_count) + estimate_note : tr("不可用");
 
     if (!ma.motion_vectors.empty()) {
-        double aspect = static_cast<double>(ma.frame_width) / ma.frame_height;
-        int viz_w = kMaxVizWidth;
-        int viz_h = static_cast<int>(viz_w / aspect);
-        if (viz_h > kMaxVizHeight) {
-            viz_h = kMaxVizHeight;
-            viz_w = static_cast<int>(viz_h * aspect);
-        }
-        double scale_x = static_cast<double>(viz_w) / ma.frame_width;
-        double scale_y = static_cast<double>(viz_h) / ma.frame_height;
+        const double aspect = static_cast<double>(ma.frame_width) / ma.frame_height;
 
-        QImage viz_img(viz_w, viz_h, QImage::Format_RGB32);
+        // 画布尺寸 = 标签可用区（扣掉边框留白）按画面比例内嵌。QLabel 不会缩放 pixmap，
+        // 画布一旦大于可用区就从右下角被裁掉：底部图例、右侧箭头全部看不见。
+        const QRect avail = viz_label_->contentsRect().adjusted(kVizInset, kVizInset, -kVizInset, -kVizInset);
+        int viz_w = std::min({avail.width(), kMaxVizWidth, static_cast<int>(std::lround(kMaxVizHeight * aspect))});
+        int viz_h = static_cast<int>(std::lround(viz_w / aspect));
+        if (viz_h > std::min(avail.height(), kMaxVizHeight)) {
+            viz_h = std::min(avail.height(), kMaxVizHeight);
+            viz_w = static_cast<int>(std::lround(viz_h * aspect));
+        }
+        // 布局还没给出空间（首次构造 / 被压得极窄）时不出图，避免 0 宽画布和除零。
+        if (viz_w < 16 || viz_h < 16)
+            return;
+
+        // 高 DPI 屏上按物理像素建图再设 devicePixelRatio，否则 1 像素线被放大成模糊的两像素。
+        const qreal dpr = std::max<qreal>(1.0, viz_label_->devicePixelRatioF());
+        QImage viz_img(QSize(static_cast<int>(std::lround(viz_w * dpr)), static_cast<int>(std::lround(viz_h * dpr))),
+                       QImage::Format_RGB32);
         viz_img.fill(QColor(13, 17, 23)); // 深色背景
 
         QPainter painter(&viz_img);
         painter.setRenderHint(QPainter::Antialiasing, true);
+        painter.scale(dpr, dpr); // 之后所有坐标都按逻辑像素（= label 尺寸）计算
+
+        double scale_x = static_cast<double>(viz_w) / ma.frame_width;
+        double scale_y = static_cast<double>(viz_h) / ma.frame_height;
 
         // 绘制运动矢量箭头。
         // 大分辨率一帧可能有几千个分区，10Hz 全量重绘会拖慢主线程；按记录顺序等距抽样，
@@ -462,7 +488,9 @@ void MacroblockView::RedrawVisualization() {
 
         if (stride > 1) {
             painter.setPen(QColor(200, 200, 200));
-            painter.drawText(10, 16, tr("抽样显示 %1/%2").arg(drawn_count).arg(all_mvs.size()));
+            const QString note = tr("抽样显示 %1/%2").arg(drawn_count).arg(all_mvs.size());
+            // 窄画布上长文本会顶出边界，按可用宽度省略。
+            painter.drawText(8, 15, painter.fontMetrics().elidedText(note, Qt::ElideRight, viz_w - 16));
         }
 
         // 高亮表格里选中的运动矢量：虚线框标出块范围，实线复描箭头，画在最后保证在最上层。
@@ -493,18 +521,35 @@ void MacroblockView::RedrawVisualization() {
             }
         }
 
-        // 绘制图例
-        painter.setPen(QPen(QColor(255, 107, 107), 2));
-        painter.drawLine(10, viz_h - 20, 30, viz_h - 20);
-        painter.setPen(QColor(200, 200, 200));
-        painter.drawText(35, viz_h - 16, tr("前向"));
-        painter.setPen(QPen(QColor(88, 166, 255), 2));
-        painter.drawLine(80, viz_h - 20, 100, viz_h - 20);
-        painter.setPen(QColor(200, 200, 200));
-        painter.drawText(105, viz_h - 16, tr("后向"));
+        // 图例：从左边依次排，放不下的项直接跳过 —— 不许画到画布外（画布外的部分
+        // 不会被 QLabel 显示，等于图例缺一块）。
+        if (viz_w >= kMinVizWidth && viz_h >= kMinVizHeightForLegend) {
+            const int line_len = 20;
+            const int gap = 5;
+            const int item_gap = 16;
+            const int y_line = viz_h - 20;
+            const int y_text = viz_h - 16;
+            int x = 8;
+            auto draw_legend = [&](const QColor& color, const QString& text) {
+                const int text_w = painter.fontMetrics().horizontalAdvance(text);
+                if (x + line_len + gap + text_w > viz_w - 8)
+                    return;
+                painter.setPen(QPen(color, 2));
+                painter.drawLine(x, y_line, x + line_len, y_line);
+                painter.setPen(QColor(200, 200, 200));
+                painter.drawText(x + line_len + gap, y_text, text);
+                x += line_len + gap + text_w + item_gap;
+            };
+            draw_legend(QColor(255, 107, 107), tr("前向"));
+            draw_legend(QColor(88, 166, 255), tr("后向"));
+        }
 
         painter.end();
-        viz_label_->setPixmap(QPixmap::fromImage(viz_img));
+        QPixmap viz_pixmap = QPixmap::fromImage(viz_img);
+        // 交给 QLabel 时带上 DPR，让 Qt 按逻辑像素摆放，而不是把位图原样拉伸。
+        viz_pixmap.setDevicePixelRatio(dpr);
+        viz_label_->setPixmap(viz_pixmap);
+        viz_drawn_size_ = viz_label_->size();
         return;
     }
 
@@ -684,6 +729,15 @@ void MacroblockView::RedrawMotionChart() {
 }
 
 bool MacroblockView::eventFilter(QObject* watched, QEvent* event) {
+    // 预览画布按标签尺寸绘制：分割器拖动 / 窗口缩放后必须重画，否则旧 pixmap 还是
+    // 按老尺寸裁好的，右下角依旧是缺的。尺寸没变就不重绘，避免和布局互相触发。
+    if (watched == viz_label_ && event->type() == QEvent::Resize) {
+        auto* resize = static_cast<QResizeEvent*>(event);
+        if (resize->size() != viz_drawn_size_ && !analysis_.motion_vectors.empty())
+            RedrawVisualization();
+        return false;
+    }
+
     if (watched != chart_label_)
         return QWidget::eventFilter(watched, event);
 

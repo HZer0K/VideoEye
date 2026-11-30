@@ -13,8 +13,11 @@
 #include <QCheckBox>
 #include <QLabel>
 #include <QMouseEvent>
+#include <QPixmap>
+#include <QResizeEvent>
 #include <QTableWidget>
 
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <vector>
@@ -65,6 +68,16 @@ QLabel* FindLabelContaining(MacroblockView* view, const QString& needle) {
 QLabel* FindChartLabel(MacroblockView* view) {
     for (QLabel* label : view->findChildren<QLabel*>()) {
         if (label->toolTip().contains(QStringLiteral("点击曲线可跳转")))
+            return label;
+    }
+    return nullptr;
+}
+
+// 运动矢量可视化预览是唯一持有 pixmap 且不是曲线图的标签（曲线在只有单点时还不画）。
+QLabel* FindVizLabel(MacroblockView* view) {
+    QLabel* chart = FindChartLabel(view);
+    for (QLabel* label : view->findChildren<QLabel*>()) {
+        if (label != chart && !label->pixmap().isNull())
             return label;
     }
     return nullptr;
@@ -637,4 +650,86 @@ TEST(MacroblockViewTests, LargeMotionVectorCountIsSubsampledInPreview) {
         }
     }
     EXPECT_TRUE(found_viz);
+}
+
+// 预览画布必须落在标签可用区内。
+// 老实现固定画 480×320 的位图，而 QLabel 不缩放 pixmap —— 只要标签比 480×320 小，
+// 右下角就被直接裁掉；图例（前向/后向）正画在底部，最先消失，看起来就是「图标不全」。
+TEST(MacroblockViewTests, PreviewCanvasFitsLabelInsteadOfBeingClipped) {
+    EnsureApp();
+    MacroblockView view;
+
+    MacroblockFrameAnalysis analysis;
+    analysis.codec_id = 27; // AV_CODEC_ID_H264
+    analysis.frame_type = 2;
+    analysis.frame_width = 640;
+    analysis.frame_height = 360;
+    analysis.has_motion_vectors = true;
+    analysis.motion_vectors = {MakeMv(32, 32, 16, 8, 4, -1)};
+    analysis.stats.total_blocks = 90;
+    analysis.stats.distinct_block_count = 1;
+    view.SetAnalysis(analysis);
+    view.FlushPending();
+
+    QLabel* viz = FindVizLabel(&view);
+    ASSERT_NE(viz, nullptr);
+
+    // 缩到控件允许的最小尺寸（320×240，比固定画布小）：画布必须跟着缩。
+    viz->resize(viz->minimumSize());
+    view.SetAnalysis(analysis);
+    view.FlushPending();
+
+    const QPixmap pixmap = viz->pixmap();
+    ASSERT_FALSE(pixmap.isNull());
+    const qreal dpr = pixmap.devicePixelRatio();
+    const int logical_w = static_cast<int>(std::lround(pixmap.width() / dpr));
+    const int logical_h = static_cast<int>(std::lround(pixmap.height() / dpr));
+    EXPECT_LE(logical_w, viz->contentsRect().width());
+    EXPECT_LE(logical_h, viz->contentsRect().height());
+
+    // 图例画在画布底部：这一行应有连续的红色线段（前向）。底部被裁掉时只剩背景色。
+    const QImage image = pixmap.toImage();
+    const int legend_y = static_cast<int>(std::lround((logical_h - 20) * dpr));
+    int red_count = 0;
+    for (int x = static_cast<int>(std::lround(10 * dpr)); x <= static_cast<int>(std::lround(28 * dpr)); ++x) {
+        for (int dy = -1; dy <= 1; ++dy) {
+            const int y = legend_y + dy;
+            if (y < 0 || y >= image.height())
+                continue;
+            const QColor c = image.pixelColor(x, y);
+            if (c.red() > 200 && c.green() < 160 && c.blue() < 160) {
+                ++red_count;
+                break;
+            }
+        }
+    }
+    EXPECT_GE(red_count, 12); // 图例线段长 20 逻辑像素
+}
+
+// 拖分割器 / 缩放窗口后要按新尺寸重画：否则 pixmap 还是按旧尺寸画的，右下角照样缺。
+TEST(MacroblockViewTests, PreviewRedrawsWhenLabelResizes) {
+    EnsureApp();
+    MacroblockView view;
+
+    MacroblockFrameAnalysis analysis;
+    analysis.codec_id = 27;
+    analysis.frame_type = 2;
+    analysis.frame_width = 1280;
+    analysis.frame_height = 720;
+    analysis.has_motion_vectors = true;
+    analysis.motion_vectors = {MakeMv(64, 64, 32, 16, 4, 1)};
+    view.SetAnalysis(analysis);
+    view.FlushPending();
+
+    QLabel* viz = FindVizLabel(&view);
+    ASSERT_NE(viz, nullptr);
+    const qint64 before = viz->pixmap().cacheKey();
+
+    viz->resize(360, 260);
+    QResizeEvent resize_event(viz->size(), QSize(320, 240));
+    QApplication::sendEvent(viz, &resize_event);
+
+    EXPECT_NE(before, viz->pixmap().cacheKey());
+    const qreal dpr = viz->pixmap().devicePixelRatio();
+    EXPECT_LE(static_cast<int>(std::lround(viz->pixmap().width() / dpr)), viz->contentsRect().width());
 }
