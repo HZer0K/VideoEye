@@ -20,6 +20,8 @@
 #include <QImage>
 #include <QKeyEvent>
 
+#include <algorithm>
+#include <climits>
 #include <vector>
 
 #include "SanitizerSkip.h"
@@ -50,6 +52,38 @@ QImage RenderToImage(QWidget& widget) {
     image.fill(Qt::black);
     widget.render(&image);
     return image;
+}
+
+// 两张同尺寸渲染结果的逐像素差异，附带差异像素的外接框。
+// 宽矮预览区那两个用例靠它判断"某块区域到底画没画"。
+struct ImageDiff {
+    int pixels = 0;
+    int min_x = INT_MAX;
+    int max_x = -1;
+    int min_y = INT_MAX;
+    int max_y = -1;
+};
+
+ImageDiff DiffImage(const QImage& a, const QImage& b) {
+    ImageDiff diff;
+    if (a.isNull() || b.isNull() || a.size() != b.size() || a.format() != QImage::Format_ARGB32 ||
+        b.format() != QImage::Format_ARGB32) {
+        return diff;
+    }
+    for (int y = 0; y < a.height(); ++y) {
+        const QRgb* row_a = reinterpret_cast<const QRgb*>(a.constScanLine(y));
+        const QRgb* row_b = reinterpret_cast<const QRgb*>(b.constScanLine(y));
+        for (int x = 0; x < a.width(); ++x) {
+            if (row_a[x] == row_b[x])
+                continue;
+            ++diff.pixels;
+            diff.min_x = std::min(diff.min_x, x);
+            diff.max_x = std::max(diff.max_x, x);
+            diff.min_y = std::min(diff.min_y, y);
+            diff.max_y = std::max(diff.max_y, y);
+        }
+    }
+    return diff;
 }
 
 } // namespace
@@ -146,6 +180,94 @@ TEST(AudioVizRendererTests, SpectrumAndWaveformDataReachRenderTarget) {
     rich_renderer.OnAudioLevelReady(0.7, 1.0);
     const QImage after_reset = RenderToImage(rich_widget);
     EXPECT_NE(placeholder_image, after_reset);
+}
+
+// ---------------------------------------------------------------------------
+// 4. 宽矮预览区（纯音频模式的实际尺寸）的律动区必须画完整
+//
+// 崩溃不掉、只是"少画一块"的回归最难发现：视频区在纯音频模式下本来就扁，
+// 旧布局按 h*38% 定环心、按 h-10 定波形带底边，865x160 时环外半径 91.6px 而环心
+// 只距顶边 60px（环顶被切掉 31px），底部波形带只剩 10px 又过不了 20px 的高度阈值
+// —— 屏幕上就是"半圈频谱 + 一条空白带"。这两个用例把这个尺寸钉住。
+// ---------------------------------------------------------------------------
+
+TEST(AudioVizRendererTests, SilentSpectrumStillClosesTheRing) {
+    SKIP_UNDER_TSAN("Qt6 的渐变光栅化在 QThreadPool 里并发跑, Qt 自身的容器/分配器不是 TSan-clean");
+    EnsureApp();
+
+    const QSize size(865, 160);
+
+    // 基线：完全没有频谱数据，环整套不画
+    VideoWidget plain_widget;
+    plain_widget.resize(size);
+    AudioVizRenderer plain_renderer;
+    plain_renderer.SetVideoWidget(&plain_widget);
+    plain_renderer.OnAudioLevelReady(0.0, 0.0);
+    const QImage plain = RenderToImage(plain_widget);
+
+    // 对照：64 个全零频段（静音段落）。柱子长度为零，但环必须仍然闭合
+    VideoWidget silent_widget;
+    silent_widget.resize(size);
+    AudioVizRenderer silent_renderer;
+    silent_renderer.SetVideoWidget(&silent_widget);
+    AudioVisualizationFrame silence;
+    silence.spectrum_bins.assign(64, 0.0);
+    silent_renderer.OnAudioVisualizationForDisplay(silence);
+    silent_renderer.OnAudioLevelReady(0.0, 0.0);
+    const QImage silent = RenderToImage(silent_widget);
+
+    const ImageDiff diff = DiffImage(plain, silent);
+    ASSERT_FALSE(plain.isNull());
+    ASSERT_FALSE(silent.isNull());
+    // 底环 + 最小柱长：静音时环依然是一整圈，而不是"只画有能量的那几根"
+    EXPECT_GT(diff.pixels, 200);
+
+    const int cx = size.width() / 2;
+    EXPECT_LT(diff.min_x, cx - 20) << "环没有覆盖到封面左侧";
+    EXPECT_GT(diff.max_x, cx + 20) << "环没有覆盖到封面右侧";
+    // 整圈落在画面内：环顶/环底的像素不能贴到控件上下边缘（贴边即是被裁掉）
+    EXPECT_GT(diff.min_y, 0);
+    EXPECT_LT(diff.max_y, size.height() - 1);
+}
+
+TEST(AudioVizRendererTests, ShortWidePreviewDrawsWaveformBand) {
+    SKIP_UNDER_TSAN("Qt6 的渐变光栅化在 QThreadPool 里并发跑, Qt 自身的容器/分配器不是 TSan-clean");
+    EnsureApp();
+
+    const QSize size(865, 160);
+    AudioVisualizationFrame base;
+    base.spectrum_bins.assign(64, 0.2);
+
+    // 有波形数据：底部波形带必须画出来（旧布局在这个尺寸下 wf_h=10 直接跳过）
+    VideoWidget with_band_widget;
+    with_band_widget.resize(size);
+    AudioVizRenderer with_band_renderer;
+    with_band_renderer.SetVideoWidget(&with_band_widget);
+    AudioVisualizationFrame with_wave = base;
+    with_wave.waveform_points.resize(64);
+    for (size_t i = 0; i < with_wave.waveform_points.size(); ++i) {
+        with_wave.waveform_points[i] = (i % 2 == 0) ? 0.85 : -0.85;
+    }
+    with_band_renderer.OnAudioVisualizationForDisplay(with_wave);
+    with_band_renderer.OnAudioLevelReady(0.4, 0.0);
+    const QImage with_band = RenderToImage(with_band_widget);
+
+    // 无波形数据：同一环、同一电平，只是底带没有内容
+    VideoWidget bare_widget;
+    bare_widget.resize(size);
+    AudioVizRenderer bare_renderer;
+    bare_renderer.SetVideoWidget(&bare_widget);
+    bare_renderer.OnAudioVisualizationForDisplay(base);
+    bare_renderer.OnAudioLevelReady(0.4, 0.0);
+    const QImage bare = RenderToImage(bare_widget);
+
+    const ImageDiff diff = DiffImage(with_band, bare);
+    ASSERT_FALSE(with_band.isNull());
+    ASSERT_FALSE(bare.isNull());
+    EXPECT_GT(diff.pixels, 500) << "宽矮预览区里底部波形带没有画出来";
+    // 差异必须落在底带内（控件下方四分之一），环与封面在两路里完全一致
+    EXPECT_GT(diff.min_y, size.height() * 3 / 4);
+    EXPECT_LT(diff.max_y, size.height());
 }
 
 // ---------------------------------------------------------------------------
