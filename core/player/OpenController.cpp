@@ -114,7 +114,11 @@ void OpenResult::Release() noexcept {
     format_ctx = nullptr;
     video_decoder.reset();
     audio_decoder.reset();
-    audio_output.reset();
+    // 被丢弃的结果里，音频设备可能还在后台初始化（Windows 首次打开可达 1 s）。
+    // 这里常常跑在 UI 线程上，直接 reset 会 join 打开线程把界面冻住 ——
+    // 交给 StopOrRetire 把等待与销毁挪到后台收尾池。
+    if (audio_output)
+        audio_output->StopOrRetire(audio_output);
 }
 
 void OpenResult::MoveFrom(OpenResult& other) noexcept {

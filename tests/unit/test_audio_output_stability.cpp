@@ -470,4 +470,46 @@ TEST(AudioOutputStabilityTest, StopClearsBacklogAndAllowsReopen) {
     EXPECT_EQ(Src(), second_state->requested);
 }
 
+// 停播时设备还在初始化（Windows 首次打开 WASAPI 实测 0.4–1.1 s）：
+// StopOrRetire 必须立刻返回、把对象交给后台收尾，绝不能在调用线程上 join 打开线程。
+// 这是「点停止 / 换文件时界面卡一下」的回归守护（主线程阻塞看门狗 300 ms 就会报）。
+TEST(AudioOutputStabilityTest, StopDuringSlowAsyncOpenDoesNotBlockCaller) {
+    const PcmFormat actual = MakeFormat(48000, 2, PcmSampleFormat::F32);
+    std::shared_ptr<FakeBackend::State> state;
+    std::atomic<int> created{0};
+    BackendInjection injection([&](AudioOutput::PullFn pull) -> std::unique_ptr<AudioOutput::Backend> {
+        auto b = std::make_unique<FakeBackend>(actual, std::move(pull), 300); // 慢设备
+        state = b->state();
+        created.store(1, std::memory_order_release);
+        return b;
+    });
+
+    auto output = std::make_unique<AudioOutput>();
+    output->OpenAsync(kSrcRate, kSrcChannels);
+
+    // 必须等打开线程真的进到后端工厂里再停：否则工厂可能还没被调用，收尾线程
+    // 会退到平台后端（测试环境没有声卡，行为不可控）。假后端在 Open 里睡 300 ms，
+    // 于是"工厂已调用"≈"设备正在初始化"，正是要复现的窗口。
+    for (int i = 0; i < 300 && created.load(std::memory_order_acquire) == 0; ++i)
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    ASSERT_EQ(1, created.load(std::memory_order_acquire)) << "打开线程没有走到后端工厂";
+    ASSERT_TRUE(output->IsOpening()) << "假后端要睡 300 ms，此刻必须仍处于打开中";
+
+    const auto t0 = std::chrono::steady_clock::now();
+    const bool stopped_inline = output->StopOrRetire(output);
+    const auto elapsed_ms =
+        std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
+
+    EXPECT_FALSE(stopped_inline) << "设备还在初始化时必须走后台收尾";
+    EXPECT_EQ(nullptr, output) << "所有权已移交收尾池，调用方不能再持有";
+    EXPECT_LT(elapsed_ms, 100) << "StopOrRetire 在调用线程上等了 " << elapsed_ms << " ms";
+
+    const std::shared_ptr<FakeBackend::State> opened_state = state;
+    ASSERT_NE(nullptr, opened_state);
+    for (int i = 0; i < 300 && opened_state->close_count == 0; ++i)
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    EXPECT_EQ(1, opened_state->open_count) << "打开流程必须走完（否则设备留着没人关）";
+    EXPECT_EQ(1, opened_state->close_count) << "后台收尾必须把设备关掉";
+}
+
 } // namespace

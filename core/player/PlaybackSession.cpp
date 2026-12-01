@@ -127,7 +127,9 @@ void PlaybackSession::Release() {
     }
     video_decoder_.reset();
     audio_decoder_.reset();
-    audio_output_.reset();
+    // 同 Stop(): 设备可能还在异步初始化，不能在这个线程上 join 打开线程。
+    if (audio_output_)
+        audio_output_->StopOrRetire(audio_output_);
     video_stream_index_ = -1;
     audio_stream_index_ = -1;
 }
@@ -202,9 +204,12 @@ void PlaybackSession::Stop(bool notify_state_change) {
         state_.store(model::PlayerState::Stopped);
         cv_.notify_one();
     }
-    // 先停设备, 唤醒可能在 Enqueue 中阻塞的解码线程
+    // 先停设备, 唤醒可能在 Enqueue 中阻塞的解码线程。
+    // 设备还在异步初始化时 Stop() 里要 join 打开线程（Windows 首次打开可达 1 s），
+    // 而本函数是从 UI 线程（停播 / 换文件）调用的 —— 走 StopOrRetire，把等待与
+    // 销毁挪到后台收尾池，避免界面卡住。
     if (audio_output_)
-        audio_output_->Stop();
+        audio_output_->StopOrRetire(audio_output_);
     if (decode_thread_.joinable() && decode_thread_.get_id() != std::this_thread::get_id()) {
         decode_thread_.join();
     }

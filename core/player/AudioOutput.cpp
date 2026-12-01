@@ -5,10 +5,12 @@
 #include <cstring>
 #include <exception>
 #include <functional>
+#include <future>
 #include <mutex>
 #include <optional>
 #include <string>
 #include <utility>
+#include <vector>
 
 #include "core/domain/task/ThreadBody.h"
 #include "infrastructure/logging/Logger.h"
@@ -49,6 +51,58 @@ AudioOutput::BackendFactory& TestBackendFactory() {
     static AudioOutput::BackendFactory factory;
     return factory;
 }
+
+// 音频设备收尾池。
+//
+// 为什么需要它: Stop() 里要 join 打开线程，而 Windows 首次打开 WASAPI 实测
+// 0.4–1.1 s。从 UI 线程（停播 / 换文件 / 释放播放会话）调用 Stop 就会把界面
+// 冻住，主线程阻塞看门狗 300 ms 就会报一次。
+//
+// 这里把"等打开线程 + 关设备 + 销毁对象"整体挪到后台：调用方只做标志位与唤醒
+// （让等设备就绪的解码线程立刻脱身），然后交出 unique_ptr。对象活得比调用方久，
+// 所以再也不会出现"主线程 join 一个正在 Initialize 的线程"。
+//
+// 线程用 std::async 起、future 存在池里；进程退出时由池的析构函数 wait 收口，
+// 不会出现"后台线程还在跑、DLL 已卸载"的退出期崩溃。
+class RetirePool {
+public:
+    static RetirePool& Instance() {
+        static RetirePool pool;
+        return pool;
+    }
+
+    void Retire(std::unique_ptr<AudioOutput> output) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        ReapFinishedLocked();
+        pending_.push_back(std::async(std::launch::async, [output = std::move(output)]() mutable {
+            if (output)
+                output->Stop();
+            output.reset();
+        }));
+    }
+
+private:
+    RetirePool() = default;
+    ~RetirePool() {
+        std::lock_guard<std::mutex> lock(mutex_);
+        for (auto& task : pending_)
+            task.wait();
+        pending_.clear();
+    }
+
+    // future 析构会阻塞，所以必须把已完成的先摘掉再追加，避免池子被历史任务拖住。
+    void ReapFinishedLocked() {
+        for (auto it = pending_.begin(); it != pending_.end();) {
+            if (it->wait_for(std::chrono::seconds(0)) == std::future_status::ready)
+                it = pending_.erase(it);
+            else
+                ++it;
+        }
+    }
+
+    std::mutex mutex_;
+    std::vector<std::future<void>> pending_;
+};
 
 } // namespace
 
@@ -956,6 +1010,27 @@ int AudioOutput::GetBufferedMs(int sample_rate, int channels) const {
 
 void AudioOutput::Stop() {
     StopInternal(true);
+}
+
+bool AudioOutput::StopOrRetire(std::unique_ptr<AudioOutput>& self) {
+    // 同步打开路径（Open 在调用线程上跑）不能把对象交给别人：Open 还在用 this。
+    // OnOpenThread 时 StopInternal 自己就不会 join，直接同步停即可。
+    if (!self || self.get() != this || OnOpenThread() || !IsOpening() || !open_thread_.joinable()) {
+        Stop();
+        return true;
+    }
+
+    // 打开线程还卡在平台 Initialize 里。先把"本次打开已有结论"这件事广播出去，
+    // 让阻塞在 Enqueue() 里的解码线程立刻返回 —— 否则接下来 join 解码线程时
+    // 还要再白等 kDeviceOpenWait（5 s）。
+    pending_play_.store(false);
+    stopping_.store(true);
+    open_finished_.store(true);
+    ring_cv_.notify_all();
+
+    // 对象所有权交给收尾池：后台线程负责 join 打开线程、关设备、销毁对象。
+    RetirePool::Instance().Retire(std::move(self));
+    return false;
 }
 
 void AudioOutput::StopInternal(bool notify_open_waiters) {

@@ -100,6 +100,24 @@ public:
     void Stop();  // 停止并关闭设备
     void Clear(); // 清空环形缓冲（seek 时调用）
 
+    /// 停止并关闭设备，但**绝不**在调用线程上等设备初始化。
+    /// Windows 首次打开 WASAPI 实测 0.4–1.1 s，而 Stop() 里要 join 打开线程 ——
+    /// 从 UI 线程（停播 / 换文件 / 释放会话）调用就会把界面冻住。
+    ///
+    /// 设备已经就绪（或根本没在打开）时等价于 Stop()；仍在打开时把对象所有权
+    /// 移交后台收尾池：先立刻唤醒等设备就绪的解码线程，再由后台线程 join 打开
+    /// 线程、关闭设备、销毁对象。
+    ///
+    /// 返回值:
+    ///   true  —— 已在本线程完成停止，self 不变（调用方继续持有）；
+    ///   false —— 所有权已移交收尾池，self 被置空。
+    bool StopOrRetire(std::unique_ptr<AudioOutput>& self);
+
+    /// 异步打开是否仍在进行（设备既没就绪，也没失败结论）。
+    bool IsOpening() const {
+        return !open_finished_.load();
+    }
+
     /// 设置音量 0.0 - 1.0
     void SetVolume(double volume);
 
