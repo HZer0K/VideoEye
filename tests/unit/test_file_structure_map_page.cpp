@@ -31,6 +31,7 @@
 #include <QToolButton>
 #include <QTreeWidget>
 #include <QVBoxLayout>
+#include <QWheelEvent>
 #include <QWidget>
 
 #include <cmath>
@@ -2129,6 +2130,43 @@ TEST(FileStructureMapPageTest, DisabledDrawingIgnoresInvisibleHitTargets) {
     QKeyEvent plus(QEvent::KeyPress, Qt::Key_Plus, Qt::NoModifier);
     QApplication::sendEvent(canvas, &plus);
     EXPECT_DOUBLE_EQ(page.ViewScale(), scale) << "关闭绘制后缩放快捷键也不该生效";
+}
+
+TEST(FileStructureMapPageTest, MouseWheelZoomsAtCursorAndClampsPlotEdges) {
+    EnsureApp();
+    FileStructureMapPage page(true);
+    page.resize(1000, 720);
+    page.show();
+    QApplication::processEvents();
+    page.SetResult(MakeMapResult());
+
+    auto* canvas = page.findChild<QWidget*>(QStringLiteral("StructureMapCanvas"));
+    ASSERT_NE(canvas, nullptr);
+    ASSERT_GT(canvas->width(), detail::kDepthLabelWidth + detail::kPlotRight);
+    const auto wheel = [canvas](int cursor_x, int delta) {
+        const QPoint position(cursor_x, canvas->height() / 2);
+        QWheelEvent event(position, canvas->mapToGlobal(position), QPoint(), QPoint(0, delta), Qt::NoButton,
+                          Qt::NoModifier, Qt::NoScrollPhase, false);
+        QApplication::sendEvent(canvas, &event);
+        EXPECT_TRUE(event.isAccepted());
+    };
+    const auto zoomed_svg = [&](int cursor_x) {
+        page.ResetView();
+        wheel(cursor_x, 120);
+        EXPECT_NEAR(page.ViewScale(), std::exp(0.35), 1e-9);
+        return page.ExportSvgBytes();
+    };
+
+    const int plot_right = canvas->width() - detail::kPlotRight;
+    const QByteArray left = zoomed_svg(detail::kDepthLabelWidth);
+    const QByteArray middle = zoomed_svg((detail::kDepthLabelWidth + plot_right) / 2);
+    const QByteArray right = zoomed_svg(plot_right);
+    EXPECT_EQ(zoomed_svg(0), left);
+    EXPECT_EQ(zoomed_svg(canvas->width() - 1), right);
+    EXPECT_NE(left, middle);
+    EXPECT_NE(middle, right);
+    wheel(canvas->width() - 1, -120);
+    EXPECT_NEAR(page.ViewScale(), 1.0, 1e-9);
 }
 
 TEST(FileStructureMapPageTest, ByteViewportToolsDisableOutsideIcicle) {

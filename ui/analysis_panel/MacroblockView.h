@@ -9,8 +9,10 @@
 // 页面本体就是 QWidget（外部 QStackedWidget 的一页），不需要再包一层 tab widget。
 //
 // 术语随编码自适应（HEVC→CTU，其余→宏块），判断依赖模型里的 CodecType 辅助函数。
-// 注意 HEVC / VP9 / AV1 的解码器不导出运动矢量（见 CodecType::SupportsMotionVectorExport），
-// 这些编码的 P/B 帧只能显示「不导出运动矢量」，只有 HEVC I 帧还能给出 CTU 网格估算。
+// HEVC / VP9 / AV1 的解码器不导出运动矢量（见 CodecType::SupportsMotionVectorExport），
+// 这些编码由 MacroblockAnalyzer 做软件块匹配兜底，数据带 MotionVectorSource::Estimated：
+// 页面用「估计块」而非 CTU/宏块称呼它，并在统计栏加「[软件估计]」前缀，避免把固定网格
+// 当成码流里的真实 CU/PU 划分。首帧没有参考帧时不出估计值，页面要说明原因。
 // 数据只在播放期产生：换文件 / 关闭分析时必须 Reset()，否则上一份素材的表格和
 // 箭头会留在页面上被当成当前文件的分析结果。
 

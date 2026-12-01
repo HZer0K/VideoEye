@@ -284,9 +284,11 @@ void MacroblockView::RefreshUi() {
     const auto& ma = analysis_;
     const auto& s = ma.stats;
 
-    // 术语自适应: HEVC→CTU, 其余→宏块
+    // 术语自适应: 码流数据 HEVC→CTU、其余→宏块。软件估计是固定网格，既不是 CTU
+    // 也不是 H.264 宏块，统一叫"估计块"，避免把网格当成码流里的真实划分。
     const bool is_hevc = CodecType::IsHevc(ma.codec_id);
-    const QString block_term = is_hevc ? tr("CTU") : tr("宏块");
+    const bool estimated = ma.motion_source == model::MotionVectorSource::Estimated;
+    const QString block_term = estimated ? tr("估计块") : (is_hevc ? tr("CTU") : tr("宏块"));
 
     // 更新统计标签
     const QString frame_type_str = FrameTypeShortName(ma.frame_type);
@@ -311,22 +313,26 @@ void MacroblockView::RefreshUi() {
                                   "B 帧的同一块会同时产生前向与后向两条记录，块大小分布、幅度分布与"
                                   "平均/最大幅度都按去重后的块统计（同一块取较大幅度）；前向/后向是参考"
                                   "记录数，两者之和可能大于去重块数。分析帧序号与帧表共用同一套"
-                                  "逐媒体帧号（Seek 跳过的帧不计数，帧表未开启也不影响编号）。"));
+                                  "逐媒体帧号（Seek 跳过的帧不计数，帧表未开启也不影响编号）。"
+                                  "\n\n标记「软件估计」时：该编码的解码器不导出运动矢量（HEVC / VP9 / AV1），"
+                                  "矢量由前后两帧的块匹配算出，块划分是固定网格而非码流里的 CU/PU 划分；"
+                                  "只有前向参考，也无法判定真实帧内块数。"));
+    const QString source_note = estimated ? tr("[软件估计] ") : QString();
     summary_label_->setText(
-        tr("分析帧 #%1 [%2] | 时间: %3s | %4总数: %5 | 去重块: %6 | 前向: %7 | 后向: %8 | 帧内: %9 | "
-           "平均MV: %10 | 最大MV: %11%12")
-            .arg(ma.frame_index)
-            .arg(frame_type_str)
-            .arg(ma.timestamp, 0, 'f', 3)
-            .arg(block_term)
-            .arg(total_blocks)
-            .arg(distinct_blocks)
-            .arg(s.forward_count)
-            .arg(s.backward_count)
-            .arg(intra_blocks)
-            .arg(s.avg_motion_magnitude, 0, 'f', 2)
-            .arg(s.max_motion_magnitude, 0, 'f', 2)
-            .arg(truncate_note));
+        source_note + tr("分析帧 #%1 [%2] | 时间: %3s | %4总数: %5 | 去重块: %6 | 前向: %7 | 后向: %8 | 帧内: %9 | "
+                         "平均MV: %10 | 最大MV: %11%12")
+                          .arg(ma.frame_index)
+                          .arg(frame_type_str)
+                          .arg(ma.timestamp, 0, 'f', 3)
+                          .arg(block_term)
+                          .arg(total_blocks)
+                          .arg(distinct_blocks)
+                          .arg(s.forward_count)
+                          .arg(s.backward_count)
+                          .arg(intra_blocks)
+                          .arg(s.avg_motion_magnitude, 0, 'f', 2)
+                          .arg(s.max_motion_magnitude, 0, 'f', 2)
+                          .arg(truncate_note));
 
     // 填充运动矢量表格 (限制最多 kMaxMotionVectorRows 行以保证流畅)
     // 新一帧的同一行已经换了矢量，旧选中没有意义；屏蔽选中变化信号，避免填充过程触发重绘。
@@ -370,10 +376,11 @@ void MacroblockView::RefreshUi() {
         table->setUpdatesEnabled(true);
     };
 
-    // 块大小分布表 — 根据 codec 动态显示尺寸行
+    // 块大小分布表 — 根据 codec 动态显示尺寸行。软件估计是固定网格，只有 16x16
+    // 一个桶会有值，继续摆 HEVC 的 14 行只会显示一屏 0。
     QStringList bs_labels;
     QList<int> bs_counts;
-    if (is_hevc) {
+    if (is_hevc && !estimated) {
         // HEVC CTU/CU 大尺寸分区 + 共有小尺寸
         bs_labels = {"64x64", "32x32", "32x16", "16x32", "32x8", "8x32", "16x16",
                      "16x8",  "8x16",  "8x8",   "8x4",   "4x8",  "4x4",  tr("其他")};
@@ -408,7 +415,8 @@ void MacroblockView::RedrawVisualization() {
 
     const auto& s = ma.stats;
     const bool is_hevc = CodecType::IsHevc(ma.codec_id);
-    const QString block_term = is_hevc ? tr("CTU") : tr("宏块");
+    const bool estimated = ma.motion_source == model::MotionVectorSource::Estimated;
+    const QString block_term = estimated ? tr("估计块") : (is_hevc ? tr("CTU") : tr("宏块"));
     const QString frame_type_str = FrameTypeShortName(ma.frame_type);
     const QString estimate_note = s.block_counts_estimated ? tr("（估算）") : QString();
     const QString intra_blocks =
@@ -540,8 +548,11 @@ void MacroblockView::RedrawVisualization() {
                 painter.drawText(x + line_len + gap, y_text, text);
                 x += line_len + gap + text_w + item_gap;
             };
-            draw_legend(QColor(255, 107, 107), tr("前向"));
-            draw_legend(QColor(88, 166, 255), tr("后向"));
+            // 软件估计只有前向参考（手里只有上一锚帧），不画"后向"图例会让人以为
+            // 这一帧没有后向记录是异常的。
+            draw_legend(QColor(255, 107, 107), estimated ? tr("前向（软件估计）") : tr("前向"));
+            if (!estimated)
+                draw_legend(QColor(88, 166, 255), tr("后向"));
         }
 
         painter.end();
@@ -556,11 +567,17 @@ void MacroblockView::RedrawVisualization() {
     if (!ma.has_motion_vectors) {
         const QString codec_name = QString::fromLatin1(CodecType::DisplayName(ma.codec_id));
         if (!CodecType::SupportsMotionVectorExport(ma.codec_id)) {
-            // 解码器能力不足 ≠ 分析失败：HEVC / VP9 / AV1 的 FFmpeg 解码器不导出
-            // AV_FRAME_DATA_MOTION_VECTORS，直说清楚，别让用户以为开了开关却没生效。
+            // 解码器不导出运动矢量 ≠ 分析失败：这些编码走软件块匹配，但需要先有一个
+            // I/P 帧当参考。刚打开/刚 Seek 的第一帧本来就还没有参考，要说清楚。
             const QString codec_label = codec_name.isEmpty() ? tr("当前编码") : codec_name;
-            viz_label_->setText(tr("%1 帧\n%2 解码器不导出运动矢量\n帧内%3数: %4")
-                                    .arg(frame_type_str, codec_label, block_term, intra_blocks));
+            if (ma.frame_type == 1) { // AV_PICTURE_TYPE_I
+                viz_label_->setText(tr("%1 帧\n%2 整帧帧内，没有运动矢量\n帧内%3数: %4")
+                                        .arg(frame_type_str, codec_label, block_term, intra_blocks));
+            } else {
+                viz_label_->setText(
+                    tr("%1 帧\n%2 解码器不导出运动矢量\n尚无软件估计结果（需要前一 I/P 帧作参考）\n帧内%3数: %4")
+                        .arg(frame_type_str, codec_label, block_term, intra_blocks));
+            }
         } else {
             viz_label_->setText(
                 tr("%1 帧\n未提供运动矢量数据\n帧内%2数: %3").arg(frame_type_str, block_term, intra_blocks));
@@ -776,14 +793,16 @@ void MacroblockView::OnExportCsv() {
 
     const auto& s = ma.stats;
     const bool is_hevc = CodecType::IsHevc(ma.codec_id);
-    const QString block_term = is_hevc ? tr("CTU") : tr("宏块");
+    const bool estimated = ma.motion_source == model::MotionVectorSource::Estimated;
+    const QString block_term = estimated ? tr("估计块") : (is_hevc ? tr("CTU") : tr("宏块"));
 
     ExportCsvStream(
         this, tr("导出宏块分析 CSV"), QStringLiteral("macroblock_analysis_frame_%1.csv").arg(ma.frame_index),
-        [this, &ma, &s, is_hevc, block_term](QTextStream& stream) {
+        [this, &ma, &s, is_hevc, estimated, block_term](QTextStream& stream) {
+            const QString source_tag = estimated ? QStringLiteral("estimated") : QStringLiteral("bitstream");
             stream << "# 运动矢量明细\n";
-            stream
-                << "序号,中心X,中心Y,块宽,块高,MVx(raw),MVy(raw),精度分母,MVx(px),MVy(px),幅度(px),角度(度),参考方向\n";
+            stream << "序号,中心X,中心Y,块宽,块高,MVx(raw),MVy(raw),精度分母,MVx(px),MVy(px),幅度(px),角度(度),"
+                      "参考方向,来源\n";
 
             for (int i = 0; i < static_cast<int>(ma.motion_vectors.size()); ++i) {
                 const auto& mv = ma.motion_vectors[i];
@@ -796,22 +815,23 @@ void MacroblockView::OnExportCsv() {
                        << static_cast<int>(mv.block_h) << "," << mv.motion_x << "," << mv.motion_y << ","
                        << mv.motion_scale << "," << QString::number(px_mx, 'f', 4) << ","
                        << QString::number(px_my, 'f', 4) << "," << QString::number(mv.motion_magnitude, 'f', 4) << ","
-                       << QString::number(mv.motion_angle, 'f', 2) << "," << ref << "\n";
+                       << QString::number(mv.motion_angle, 'f', 2) << "," << ref << "," << source_tag << "\n";
             }
 
             // 菜单提示承诺导出「块大小分布与幅度分布」，这里补上；否则 CSV 只有明细，
             // 想复算统计还得自己写脚本。
             stream << "\n# 帧统计\n";
-            stream << "分析帧序号,时间戳(s),帧类型," << block_term
+            stream << "分析帧序号,时间戳(s),帧类型,矢量来源," << block_term
                    << "总数（估算）,去重块,前向,后向,帧内,平均幅度(px),最大幅度(px)\n";
             stream << ma.frame_index << "," << QString::number(ma.timestamp, 'f', 3) << "," << ma.frame_type << ","
-                   << s.total_blocks << "," << s.distinct_block_count << "," << s.forward_count << ","
-                   << s.backward_count << "," << s.intra_count << "," << QString::number(s.avg_motion_magnitude, 'f', 3)
-                   << "," << QString::number(s.max_motion_magnitude, 'f', 3) << "\n";
+                   << source_tag << "," << s.total_blocks << "," << s.distinct_block_count << "," << s.forward_count
+                   << "," << s.backward_count << "," << s.intra_count << ","
+                   << QString::number(s.avg_motion_magnitude, 'f', 3) << ","
+                   << QString::number(s.max_motion_magnitude, 'f', 3) << "\n";
 
             QStringList block_labels;
             QList<int> block_counts;
-            if (is_hevc) {
+            if (is_hevc && !estimated) {
                 block_labels = {"64x64", "32x32", "32x16", "16x32", "32x8", "8x32", "16x16",
                                 "16x8",  "8x16",  "8x8",   "8x4",   "4x8",  "4x4",  "other"};
                 block_counts = {s.count_64x64, s.count_32x32, s.count_32x16, s.count_16x32, s.count_32x8,

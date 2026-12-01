@@ -455,6 +455,9 @@ void RealtimeAnalysisController::DiscardPendingMacroblock() {
     // 让新位置的第一帧立即投递，而不是再等 100ms。
     pending_macroblock_.reset();
     macroblock_last_emit_ = std::chrono::steady_clock::time_point{};
+    // 软件运动估计的参考帧也必须一起丢：留着上一位置的帧，新位置第一个 P 帧
+    // 会拿它做块匹配，画出一整屏毫无意义的矢量。
+    macroblock_analyzer_.ResetReferenceFrame();
 }
 
 bool RealtimeAnalysisController::AnalyzeMacroblockFrame(const AVFrame* frame, int frame_index, int64_t pts,

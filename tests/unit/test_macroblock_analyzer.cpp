@@ -1,15 +1,22 @@
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <cstddef>
+#include <cstdint>
+#include <cstdlib>
 #include <memory>
+#include <string>
 #include <vector>
 
 #include "core/analysis/quality/MacroblockAnalyzer.h"
 
 extern "C" {
+#include <libavcodec/avcodec.h>
 #include <libavcodec/codec_id.h>
+#include <libavformat/avformat.h>
 #include <libavutil/frame.h>
 #include <libavutil/motion_vector.h>
+#include <libavutil/pixfmt.h>
 }
 
 namespace {
@@ -175,6 +182,292 @@ TEST(MacroblockCodecTypeTests, ReportsWhichCodecsExportMotionVectors) {
     EXPECT_STREQ(DisplayName(videoeye::CodecType::kAv1), "AV1");
     EXPECT_STREQ(DisplayName(videoeye::CodecType::kAv1Ffmpeg6), "AV1");
     EXPECT_STREQ(DisplayName(9999), "");
+}
+
+// ---- 软件运动估计：解码器不导出运动矢量时的兜底 ----
+//
+// HEVC / VP9 / AV1 拿不到 AV_FRAME_DATA_MOTION_VECTORS，宏块页改由前后两帧的块匹配
+// 给出估计矢量。下面既测估计器本身（合成平移能否还原），也测分析器的接线
+// （该走估计的走、不该走的别乱走）。
+
+// 低频（8x8 块双线性放大）纹理：块匹配的 SAD 曲面必须随位移连续变化，
+// 纯白噪声的 SAD 除真实极小点外是一片高原，三步搜索无法从远处收敛过去 ——
+// 那是测试纹理病态，不是估计器的缺陷。真实视频也基本是连续的。
+void FillSmoothLuma(AVFrame* frame, unsigned seed) {
+    const int w = frame->width;
+    const int h = frame->height;
+    const int gw = (w + 7) / 8 + 2;
+    const int gh = (h + 7) / 8 + 2;
+    std::vector<float> coarse(static_cast<std::size_t>(gw) * gh);
+    for (auto& value : coarse) {
+        seed = seed * 1103515245u + 12345u;
+        value = static_cast<float>((seed >> 16) & 0xFF);
+    }
+    for (int y = 0; y < h; ++y) {
+        auto* row = frame->data[0] + static_cast<std::ptrdiff_t>(y) * frame->linesize[0];
+        const float gy = static_cast<float>(y) / 8.0f;
+        const int y0 = static_cast<int>(gy);
+        const float fy = gy - static_cast<float>(y0);
+        for (int x = 0; x < w; ++x) {
+            const float gx = static_cast<float>(x) / 8.0f;
+            const int x0 = static_cast<int>(gx);
+            const float fx = gx - static_cast<float>(x0);
+            const float a = coarse[static_cast<std::size_t>(y0) * gw + x0];
+            const float b = coarse[static_cast<std::size_t>(y0) * gw + x0 + 1];
+            const float c = coarse[static_cast<std::size_t>(y0 + 1) * gw + x0];
+            const float d = coarse[static_cast<std::size_t>(y0 + 1) * gw + x0 + 1];
+            const float top = a * (1.0f - fx) + b * fx;
+            const float bottom = c * (1.0f - fx) + d * fx;
+            const float value = top * (1.0f - fy) + bottom * fy;
+            row[x] = static_cast<uint8_t>(std::clamp(value, 0.0f, 255.0f));
+        }
+    }
+}
+
+// cur(x, y) = ref(x + dx, y + dy)：整帧平移 (dx, dy)，越界部分复制边缘。
+void FillShiftedLuma(AVFrame* cur, const AVFrame* ref, int dx, int dy) {
+    for (int y = 0; y < cur->height; ++y) {
+        auto* row = cur->data[0] + static_cast<std::ptrdiff_t>(y) * cur->linesize[0];
+        for (int x = 0; x < cur->width; ++x) {
+            const int sx = std::clamp(x + dx, 0, ref->width - 1);
+            const int sy = std::clamp(y + dy, 0, ref->height - 1);
+            row[x] = ref->data[0][static_cast<std::ptrdiff_t>(sy) * ref->linesize[0] + sx];
+        }
+    }
+}
+
+// av_frame_free 收的是 AVFrame**，unique_ptr 默认按值传指针，需要包一层。
+struct FrameDeleter {
+    void operator()(AVFrame* frame) const {
+        av_frame_free(&frame);
+    }
+};
+
+std::unique_ptr<AVFrame, FrameDeleter> MakeLumaFrame(int width, int height) {
+    AVFrame* frame = av_frame_alloc();
+    if (!frame)
+        return {nullptr, FrameDeleter{}};
+    frame->format = AV_PIX_FMT_YUV420P;
+    frame->width = width;
+    frame->height = height;
+    if (av_frame_get_buffer(frame, 32) < 0) {
+        av_frame_free(&frame);
+        return {nullptr, FrameDeleter{}};
+    }
+    return {frame, FrameDeleter{}};
+}
+
+TEST(MotionEstimatorTests, RecoversUniformTranslation) {
+    constexpr int kSize = 96;
+    constexpr int kShiftX = 3;
+    constexpr int kShiftY = -2;
+
+    auto ref_frame = MakeLumaFrame(kSize, kSize);
+    auto cur_frame = MakeLumaFrame(kSize, kSize);
+    ASSERT_TRUE(ref_frame != nullptr);
+    ASSERT_TRUE(cur_frame != nullptr);
+    FillSmoothLuma(ref_frame.get(), 7u);
+    FillShiftedLuma(cur_frame.get(), ref_frame.get(), kShiftX, kShiftY);
+
+    videoeye::MotionEstimator estimator;
+    videoeye::MotionEstimator::Plane cur_plane{cur_frame->data[0], cur_frame->linesize[0], kSize, kSize, 8};
+    videoeye::MotionEstimator::Plane ref_plane{ref_frame->data[0], ref_frame->linesize[0], kSize, kSize, 8};
+    const auto blocks = estimator.Estimate(cur_plane, ref_plane);
+    ASSERT_FALSE(blocks.empty());
+
+    // 只统计"安全区"里的块：边界块的参考窗口被 clamp 截断，本来就不该期望还原位移。
+    int checked = 0;
+    int matched = 0;
+    for (const auto& block : blocks) {
+        if (block.block_x < 24 || block.block_x > kSize - 24 || block.block_y < 24 || block.block_y > kSize - 24)
+            continue;
+        ++checked;
+        if (block.motion_x == kShiftX * 4 && block.motion_y == kShiftY * 4)
+            ++matched;
+    }
+    EXPECT_GT(checked, 0);
+    EXPECT_GE(matched, checked * 9 / 10) << "matched=" << matched << " checked=" << checked;
+}
+
+TEST(MotionEstimatorTests, GivesUpOnUnrelatedFrames) {
+    constexpr int kSize = 64;
+    std::vector<uint8_t> a(static_cast<std::size_t>(kSize) * kSize);
+    std::vector<uint8_t> b(a.size());
+    unsigned seed = 11;
+    for (auto& sample : a) {
+        seed = seed * 1103515245u + 12345u;
+        sample = static_cast<uint8_t>((seed >> 16) & 0xFF);
+    }
+    for (auto& sample : b) {
+        seed = seed * 1103515245u + 12345u;
+        sample = static_cast<uint8_t>((seed >> 16) & 0xFF);
+    }
+
+    videoeye::MotionEstimator estimator;
+    videoeye::MotionEstimator::Plane a_plane{a.data(), kSize, kSize, kSize, 8};
+    videoeye::MotionEstimator::Plane b_plane{b.data(), kSize, kSize, kSize, 8};
+    const auto blocks = estimator.Estimate(a_plane, b_plane);
+    const int grid_total = (kSize / 16) * (kSize / 16);
+    // 两帧毫无关系时不该输出"完美匹配"的假矢量；允许个别块误判，但不能铺满全帧。
+    EXPECT_LT(static_cast<int>(blocks.size()), grid_total / 2);
+}
+
+TEST(MacroblockSoftwareEstimationTests, HevcPredictedFrameFallsBackToBlockMatching) {
+    auto ref_frame = MakeLumaFrame(64, 64);
+    auto cur_frame = MakeLumaFrame(64, 64);
+    ASSERT_TRUE(ref_frame != nullptr);
+    ASSERT_TRUE(cur_frame != nullptr);
+    FillSmoothLuma(ref_frame.get(), 3u);
+    FillShiftedLuma(cur_frame.get(), ref_frame.get(), 3, -2);
+
+    videoeye::MacroblockAnalyzer analyzer;
+
+    // I 帧没有参考，估计不该介入：它是参考帧的提供者。
+    const auto intra = analyzer.AnalyzeFrame(ref_frame.get(), 0, 0, 0.0, AV_PICTURE_TYPE_I, AV_CODEC_ID_HEVC);
+    EXPECT_EQ(intra.motion_source, videoeye::model::MotionVectorSource::None);
+
+    const auto inter = analyzer.AnalyzeFrame(cur_frame.get(), 1, 0, 0.04, AV_PICTURE_TYPE_P, AV_CODEC_ID_HEVC);
+    EXPECT_EQ(inter.motion_source, videoeye::model::MotionVectorSource::Estimated);
+    EXPECT_TRUE(inter.has_motion_vectors);
+    EXPECT_EQ(inter.stats.estimated_block_size, 16);
+    // 真实 CU 划分与帧内块数无法从像素还原，估计路径必须保持"不可用"。
+    EXPECT_FALSE(inter.stats.intra_count_available);
+    EXPECT_EQ(inter.stats.intra_count, 0);
+    EXPECT_EQ(inter.stats.total_blocks, (64 / 16) * (64 / 16));
+    EXPECT_GT(inter.stats.distinct_block_count, 0);
+    EXPECT_EQ(inter.stats.backward_count, 0); // 只有前向参考
+
+    bool found_shift = false;
+    for (const auto& mv : inter.motion_vectors) {
+        if (mv.motion_x == 3 * 4 && mv.motion_y == -2 * 4) {
+            found_shift = true;
+            break;
+        }
+    }
+    EXPECT_TRUE(found_shift);
+}
+
+// ---- 真实文件端到端（可选）----
+//
+// 合成帧证明不了「解码器实际吐出的 AVFrame 能不能按 Y 平面读」：位深、linesize 对齐、
+// 帧重排顺序都只有真实解码器能覆盖。设置 VIDEOEYE_MV_PROBE_DIR 指向含测试视频的
+// 目录才跑（生成命令见视频路径旁的说明），CI 不设直接跳过。
+
+namespace {
+
+std::string ProbeSamplePath(const char* file_name) {
+    const char* dir = std::getenv("VIDEOEYE_MV_PROBE_DIR");
+    if (!dir || !*dir)
+        return std::string();
+    std::string path(dir);
+    if (!path.empty() && path.back() != '/' && path.back() != '\\')
+        path.push_back('/');
+    path += file_name;
+    return path;
+}
+
+struct ProbeResult {
+    bool opened = false;
+    int matched_frames = 0; // 来源符合预期的帧数
+    int total_frames = 0;
+};
+
+// 解码前 40 帧交给宏块分析器，统计 motion_source == expected 的帧数。
+ProbeResult ProbeMotionSource(const std::string& path, videoeye::model::MotionVectorSource expected) {
+    ProbeResult result;
+    AVFormatContext* format = nullptr;
+    if (avformat_open_input(&format, path.c_str(), nullptr, nullptr) < 0)
+        return result;
+
+    AVCodecContext* codec = nullptr;
+    AVPacket* packet = av_packet_alloc();
+    AVFrame* frame = av_frame_alloc();
+    do {
+        if (avformat_find_stream_info(format, nullptr) < 0)
+            break;
+        const int index = av_find_best_stream(format, AVMEDIA_TYPE_VIDEO, -1, -1, nullptr, 0);
+        if (index < 0)
+            break;
+        AVStream* stream = format->streams[index];
+        const AVCodec* decoder = avcodec_find_decoder(stream->codecpar->codec_id);
+        if (!decoder)
+            break;
+        codec = avcodec_alloc_context3(decoder);
+        if (!codec || avcodec_parameters_to_context(codec, stream->codecpar) < 0)
+            break;
+        // 与 VideoDecoder 同样打开 MVS 导出，否则 H.264 对照路径拿不到码流矢量。
+        codec->export_side_data |= AV_CODEC_EXPORT_DATA_MVS;
+        if (avcodec_open2(codec, decoder, nullptr) < 0)
+            break;
+
+        result.opened = true;
+        videoeye::MacroblockAnalyzer analyzer;
+        while (av_read_frame(format, packet) >= 0 && result.total_frames < 40) {
+            if (packet->stream_index != index) {
+                av_packet_unref(packet);
+                continue;
+            }
+            if (avcodec_send_packet(codec, packet) == 0) {
+                while (avcodec_receive_frame(codec, frame) == 0) {
+                    const auto analysis = analyzer.AnalyzeFrame(frame, result.total_frames, frame->pts, 0.0,
+                                                                frame->pict_type, stream->codecpar->codec_id);
+                    ++result.total_frames;
+                    if (analysis.motion_source == expected)
+                        ++result.matched_frames;
+                    av_frame_unref(frame);
+                    if (result.total_frames >= 40)
+                        break;
+                }
+            }
+            av_packet_unref(packet);
+        }
+    } while (false);
+
+    av_frame_free(&frame);
+    av_packet_free(&packet);
+    avcodec_free_context(&codec);
+    avformat_close_input(&format);
+    return result;
+}
+
+} // namespace
+
+TEST(MacroblockSoftwareEstimationRealFileTests, HevcFileYieldsEstimatedVectors) {
+    const std::string path = ProbeSamplePath("hevc.mp4");
+    if (path.empty())
+        GTEST_SKIP() << "set VIDEOEYE_MV_PROBE_DIR to a folder containing hevc.mp4";
+    const auto result = ProbeMotionSource(path, videoeye::model::MotionVectorSource::Estimated);
+    ASSERT_TRUE(result.opened) << path;
+    EXPECT_GT(result.total_frames, 0);
+    EXPECT_GT(result.matched_frames, 0) << "HEVC 的 P/B 帧没有拿到软件估计矢量";
+}
+
+TEST(MacroblockSoftwareEstimationRealFileTests, H264FileStillUsesBitstreamVectors) {
+    const std::string path = ProbeSamplePath("h264.mp4");
+    if (path.empty())
+        GTEST_SKIP() << "set VIDEOEYE_MV_PROBE_DIR to a folder containing h264.mp4";
+    const auto result = ProbeMotionSource(path, videoeye::model::MotionVectorSource::Bitstream);
+    ASSERT_TRUE(result.opened) << path;
+    EXPECT_GT(result.total_frames, 0);
+    // H.264 必须继续走码流矢量：一旦被软件估计顶替，两条路径的统计口径就混了。
+    EXPECT_GT(result.matched_frames, 0);
+}
+
+TEST(MacroblockSoftwareEstimationTests, CodecsThatExportMotionVectorsAreNotEstimated) {
+    auto ref_frame = MakeLumaFrame(64, 64);
+    auto cur_frame = MakeLumaFrame(64, 64);
+    ASSERT_TRUE(ref_frame != nullptr);
+    ASSERT_TRUE(cur_frame != nullptr);
+    FillSmoothLuma(ref_frame.get(), 5u);
+    FillShiftedLuma(cur_frame.get(), ref_frame.get(), 2, 2);
+
+    videoeye::MacroblockAnalyzer analyzer;
+    analyzer.AnalyzeFrame(ref_frame.get(), 0, 0, 0.0, AV_PICTURE_TYPE_I, AV_CODEC_ID_H264);
+    // H.264 的解码器本就导出运动矢量；本帧没有记录时是"没有"，不能拿像素估计顶替，
+    // 否则同一编码会出现两套互不可比的统计口径。
+    const auto inter = analyzer.AnalyzeFrame(cur_frame.get(), 1, 0, 0.04, AV_PICTURE_TYPE_P, AV_CODEC_ID_H264);
+    EXPECT_EQ(inter.motion_source, videoeye::model::MotionVectorSource::None);
+    EXPECT_FALSE(inter.has_motion_vectors);
 }
 
 } // namespace

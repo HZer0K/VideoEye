@@ -481,9 +481,8 @@ protected:
         if ((event->modifiers() & Qt::ShiftModifier) && view_kind_ == smd::MapViewKind::Icicle) {
             SetFirstRow(first_row_ + (delta > 0 ? -1 : 1));
         } else if (view_kind_ == smd::MapViewKind::Icicle) {
-            const double px =
-                std::max(0.0, std::min(1.0, static_cast<double>(event->position().x() - geom.left) / geom.width));
-            const double anchor = view_.FromScreen(px);
+            const double cursor_fraction = (event->position().x() - geom.left) / geom.width;
+            const double anchor = view_.FromScreen(std::fmax(0.0, std::fmin(1.0, cursor_fraction)));
             SetView(smd::ZoomAt(view_, anchor, std::exp(delta / 120.0 * 0.35)));
         } else {
             event->ignore(); // treemap / 包带没有字节视窗，别把滚轮吞了
