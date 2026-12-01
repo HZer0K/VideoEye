@@ -167,17 +167,20 @@ inline bool FileSizeOf(const std::string& path, int64_t& size_out) {
     return true;
 }
 
-// Linux 同一目录批量查分片时复用目录快照，避免网络盘上逐路径 stat
-// 的放大开销；其他平台逐文件查询，快照不追踪解析期间的后续变化。
+// 同一目录批量查分片时复用目录快照，避免逐路径 stat 的放大开销。
+// 快照在"同一目录第 32 次查询"后才建立，所以零散查询仍是单次 stat；
+// 快照不追踪解析期间的后续变化（一次解析里分片目录被视为静态）。
+//
+// 以前这里只有 Linux 走快照、其他平台逐路径 stat。Windows 上实测每 5000 个
+// 合成分片（SegmentTemplate 展开上限）要多花 ~1.2 s —— 一份 430 字节的清单
+// 就能让结构分析卡住 1.4 s，纯属白等（目录没变，查的还是同一批不存在的文件）。
+// 快照逻辑本身是 std::filesystem 的可移植实现，因此所有平台统一走它。
 class LocalFileSizeCache {
 public:
     bool FileSizeOf(const std::string& path, int64_t& size_out, const std::atomic<bool>* cancel = nullptr) {
         size_out = 0;
         if (path.empty() || (cancel != nullptr && cancel->load()))
             return false;
-#ifndef __linux__
-        return videoeye::manifest::FileSizeOf(path, size_out);
-#else
         const auto native_path = ToNativePath(path);
         if (native_path.empty())
             return false;
@@ -214,7 +217,6 @@ public:
         if (snapshot.folded_names.find(AsciiLower(name)) != snapshot.folded_names.end())
             return videoeye::manifest::FileSizeOf(path, size_out);
         return false;
-#endif
     }
 
 private:
@@ -242,8 +244,19 @@ private:
         snapshot.attempted = true;
         if (file_budget == 0 || (cancel != nullptr && cancel->load()))
             return false;
+        std::error_code dir_ec;
+        const std::filesystem::path probe_dir = dir.empty() ? std::filesystem::path(".") : dir;
+        // 目录本身不存在（不是"打不开"）：它下面不可能有文件。直接落一份空快照，
+        // 后续查询命中"缺失"即可 —— 否则每个分片都要 stat 一次不存在的路径，
+        // 5000 个合成分片就是上千次系统调用。
+        if (!std::filesystem::is_directory(probe_dir, dir_ec) && !dir_ec) {
+            snapshot.files.clear();
+            snapshot.folded_names.clear();
+            snapshot.loaded = true;
+            return true;
+        }
         std::error_code ec;
-        std::filesystem::directory_iterator it(dir.empty() ? std::filesystem::path(".") : dir, ec);
+        std::filesystem::directory_iterator it(probe_dir, ec);
         const std::filesystem::directory_iterator end;
         size_t entries = 0;
         while (!ec && it != end) {

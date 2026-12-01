@@ -562,6 +562,9 @@ TEST(CorpusRobustnessTest, DashExtremeSegmentCountIsTruncated) {
     const bool ok = videoeye::DashManifestAnalyzer::ParseText(text, kCorpusDir, out);
 
     EXPECT_LT(ElapsedMs(t0), kPerSampleBudgetMs);
+    // 除了"必须有界"，还要求"便宜"：展开 5000 个合成分片时，每个分片都按路径
+    // stat 一次会白花 ~1.2 s（Windows 上实测），目录快照命中后应在几十毫秒级。
+    EXPECT_LT(ElapsedMs(t0), 1000) << "极端分片数的展开仍在逐分片做文件系统探测";
     EXPECT_TRUE(ok);
     ASSERT_EQ(out.representations.size(), 1u);
     EXPECT_EQ(out.representations[0].segments.size(), 5000u);
