@@ -63,8 +63,11 @@ public:
     // 抽帧导出。若上一次抽帧的线程还没退出来，本次请求**排队**而不是立即启动：
     // 两次任务写同一个输出目录、文件名只由帧序号决定，并行跑会互相覆盖产物。
     // 排队请求会在旧线程真正结束的 finished 回调里自动续跑（用户不必再点一次）。
+    // keyframes_only / frame_indices 分别对应「仅关键帧」「指定帧序号」两种抽帧范围
+    // （序号从 0 开始，与视频帧页 # 列一致）；frame_indices 非空时优先于 keyframes_only。
     void StartVideoFrameExport(const QString& output_dir, const QString& format, int jpg_quality = 90,
-                               int frame_interval = 1);
+                               int frame_interval = 1, bool keyframes_only = false,
+                               const std::vector<int>& frame_indices = {});
     // 只置取消标志并请求线程退出，**不等待**：调用方在 UI 线程，绝不能被卡住。
     void CancelVideoFrameExport();
 
@@ -88,8 +91,8 @@ public:
 private:
     bool IsFrameExportWorkerAlive() const;
     bool IsMediaExportWorkerAlive() const;
-    void StartVideoFrameExportNow(const QString& output_dir, const QString& format, int jpg_quality,
-                                  int frame_interval);
+    void StartVideoFrameExportNow(const QString& output_dir, const QString& format, int jpg_quality, int frame_interval,
+                                  bool keyframes_only, const std::vector<int>& frame_indices);
     void StartMediaExportNow(const exporter::ExportOptions& opt);
     // 只请求旧线程停止（置取消标志 / 断开信号 / 不限时地"看一眼"是否已结束），
     // 绝不阻塞等待。排队请求由它保留；用户主动取消请走 CancelXxxExport()。
@@ -109,6 +112,8 @@ private:
         QString format;
         int jpg_quality = 90;
         int frame_interval = 1;
+        bool keyframes_only = false;
+        std::vector<int> frame_indices;
     };
 
     // 导出信号的对外出口。以成员（而不是指针）持有：随本对象一起生灭，

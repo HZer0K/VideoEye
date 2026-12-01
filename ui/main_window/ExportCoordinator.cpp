@@ -7,13 +7,60 @@
 
 #include <QFileDialog>
 #include <QInputDialog>
+#include <QLineEdit>
 #include <QMessageBox>
 #include <QProgressDialog>
 
 #include <algorithm>
+#include <vector>
 
 namespace videoeye {
 namespace ui {
+
+namespace {
+
+// 解析「指定帧序号」输入: "0,4,9-19"（中文逗号、空格也认）-> 升序去重的帧序号。
+// 序号从 0 开始，与实时「视频帧」页的 # 列同口径。
+// 无效输入（非数字、范围写反、负数）一律返回 false，由调用方提示重输。
+bool ParseFrameIndices(const QString& text, std::vector<int>& out) {
+    // 一次导出的帧数上限: 上百万帧多半是输入错误（少个逗号把 10-20 写成一整段），
+    // 真这么导也只会把磁盘写满。
+    constexpr qint64 kMaxFrameIndices = 1000000;
+    out.clear();
+    QString cleaned = text;
+    cleaned.replace(QChar(0xFF0C), QChar(',')); // 全角逗号
+    cleaned.remove(QChar(' '));
+    cleaned.remove(QChar('\t'));
+    const QStringList parts = cleaned.split(QChar(','), Qt::SkipEmptyParts);
+    if (parts.isEmpty())
+        return false;
+    for (const QString& part : parts) {
+        const int dash = part.indexOf(QChar('-'));
+        bool ok_first = false;
+        bool ok_last = false;
+        int first = 0;
+        int last = 0;
+        if (dash < 0) {
+            first = part.toInt(&ok_first);
+            last = first;
+            ok_last = ok_first;
+        } else {
+            first = part.left(dash).toInt(&ok_first);
+            last = part.mid(dash + 1).toInt(&ok_last);
+        }
+        if (!ok_first || !ok_last || first < 0 || last < first)
+            return false;
+        if (static_cast<qint64>(last) - first + 1 + static_cast<qint64>(out.size()) > kMaxFrameIndices)
+            return false;
+        for (int i = first; i <= last; ++i)
+            out.push_back(i);
+    }
+    std::sort(out.begin(), out.end());
+    out.erase(std::unique(out.begin(), out.end()), out.end());
+    return !out.empty();
+}
+
+} // namespace
 
 ExportCoordinator::ExportCoordinator(player::MediaPlayer* player, QWidget* dialog_parent, QObject* parent)
     : QObject(parent), player_(player), dialog_parent_(dialog_parent) {
@@ -117,14 +164,41 @@ void ExportCoordinator::OnExportVideoFrames() {
         }
     }
 
-    const int interval =
-        QInputDialog::getInt(dialog_parent_, tr("抽帧间隔"), tr("每 N 帧导出 1 帧 (N>=1):"), 1, 1, 1000000, 1, &ok);
-    if (!ok) {
+    // 抽帧范围: 全部帧（按间隔）/ 仅关键帧 / 指定帧序号 —— 三种互斥。
+    const QStringList ranges = {tr("全部帧（按间隔）"), tr("仅关键帧"), tr("指定帧序号")};
+    const QString range =
+        QInputDialog::getItem(dialog_parent_, tr("抽帧范围"), tr("选择抽帧范围:"), ranges, 0, false, &ok);
+    if (!ok || range.isEmpty()) {
         return;
     }
 
+    int interval = 1;
+    bool keyframes_only = false;
+    std::vector<int> frame_indices;
+    if (range == ranges[0]) {
+        interval =
+            QInputDialog::getInt(dialog_parent_, tr("抽帧间隔"), tr("每 N 帧导出 1 帧 (N>=1):"), 1, 1, 1000000, 1, &ok);
+        if (!ok) {
+            return;
+        }
+    } else if (range == ranges[1]) {
+        keyframes_only = true;
+    } else {
+        const QString text = QInputDialog::getText(
+            dialog_parent_, tr("指定帧序号"), tr("要导出的帧序号（从 0 开始，与视频帧页 # 列一致；支持 0,4,9-19）:"),
+            QLineEdit::Normal, QString(), &ok);
+        if (!ok) {
+            return;
+        }
+        if (!ParseFrameIndices(text, frame_indices)) {
+            QMessageBox::warning(dialog_parent_, tr("提示"),
+                                 tr("帧序号格式不正确，请用 0,4,9-19 这样的写法（从 0 开始）"));
+            return;
+        }
+    }
+
     emit StatusMessage(tr("开始导出视频帧..."));
-    player_->StartVideoFrameExport(dir, format, quality, interval);
+    player_->StartVideoFrameExport(dir, format, quality, interval, keyframes_only, frame_indices);
 }
 
 void ExportCoordinator::OnExportVideo() {

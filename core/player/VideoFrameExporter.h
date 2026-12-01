@@ -3,6 +3,7 @@
 #include <QObject>
 #include <QString>
 #include <atomic>
+#include <vector>
 
 #include "infrastructure/concurrency/TaskManager.h"
 
@@ -14,6 +15,17 @@ class VideoFrameExporter : public QObject {
     Q_OBJECT
 
 public:
+    // 抽帧范围。三种语义互斥，按优先级生效:
+    //   * frame_indices 非空: 只导出这些帧序号（从 0 开始，与实时「视频帧」页的 # 列
+    //     一致；产物文件名里的序号是同一帧的 1 基写法）；
+    //   * keyframes_only: 只导出关键帧（解码帧带 AV_FRAME_FLAG_KEY）；
+    //   * 两者都不给: 每 frame_interval 帧导出 1 帧（原有行为）。
+    // 序号按解码输出顺序（显示顺序）计数。
+    struct Selection {
+        bool keyframes_only = false;
+        std::vector<int> frame_indices;
+    };
+
     explicit VideoFrameExporter(QObject* parent = nullptr);
 
     // 取消令牌由所有者在**线程启动之前**注入。
@@ -26,7 +38,7 @@ public:
     }
 
     void Export(const QString& url, const QString& output_dir, const QString& format, int jpg_quality,
-                int frame_interval);
+                int frame_interval, const Selection& selection = Selection());
     void Cancel();
     bool IsExporting() const {
         return exporting_.load();

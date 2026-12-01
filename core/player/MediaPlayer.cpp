@@ -682,8 +682,10 @@ model::StreamStats MediaPlayer::GetCurrentStats() const {
 // 上，门面不再做转发连接。拆分的理由与"绝不能改"的几条约定都写在那个文件头。
 
 void MediaPlayer::StartVideoFrameExport(const QString& output_dir, const QString& format, int jpg_quality,
-                                        int frame_interval) {
-    impl_->export_controller_.StartVideoFrameExport(output_dir, format, jpg_quality, frame_interval);
+                                        int frame_interval, bool keyframes_only,
+                                        const std::vector<int>& frame_indices) {
+    impl_->export_controller_.StartVideoFrameExport(output_dir, format, jpg_quality, frame_interval, keyframes_only,
+                                                    frame_indices);
 }
 
 void MediaPlayer::CancelVideoFrameExport() {

@@ -6,7 +6,10 @@
 #include <QFile>
 #include <QImage>
 #include <limits>
+#include <unordered_set>
 #include <vector>
+
+#include "infrastructure/logging/Logger.h"
 
 extern "C" {
 #include <libavcodec/avcodec.h>
@@ -51,7 +54,7 @@ void VideoFrameExporter::Cancel() {
 }
 
 void VideoFrameExporter::Export(const QString& url, const QString& output_dir, const QString& format, int jpg_quality,
-                                int frame_interval) {
+                                int frame_interval, const Selection& selection) {
     exporting_ = true;
     // 取消状态只由外部写，这里绝不重置：启动前点的取消必须能被看到，
     // 否则"立即取消"会被吃掉、导出照常跑完全片。
@@ -185,6 +188,8 @@ void VideoFrameExporter::Export(const QString& url, const QString& output_dir, c
     }
 
     AVStream* vs = fmt->streams[vindex];
+    // 指定帧序号先去重: 进度总量与"漏了哪些帧"的统计都以去重后的集合为准。
+    const std::unordered_set<int> requested_frames(selection.frame_indices.begin(), selection.frame_indices.end());
     int total_frames = 0;
     if (vs->nb_frames > 0) {
         total_frames = static_cast<int>(vs->nb_frames);
@@ -198,7 +203,13 @@ void VideoFrameExporter::Export(const QString& url, const QString& output_dir, c
             }
         }
     }
-    if (total_frames > 0 && frame_interval > 1) {
+    if (!requested_frames.empty()) {
+        // 指定帧序号: 进度总量就是请求的帧数（找不到的帧不会让进度走满）
+        total_frames = static_cast<int>(requested_frames.size());
+    } else if (selection.keyframes_only) {
+        // 关键帧总数只有解码完才知道: 量程给 0, 进度框走 busy 档而不是假装有进度
+        total_frames = 0;
+    } else if (total_frames > 0 && frame_interval > 1) {
         total_frames = (total_frames + frame_interval - 1) / frame_interval;
     }
     emit ExportStarted(total_frames);
@@ -251,6 +262,8 @@ void VideoFrameExporter::Export(const QString& url, const QString& output_dir, c
     }
 
     int decoded_index = 0;
+    // 实际命中并导出的指定帧序号: 收尾时用它报出"请求了但文件里没有"的帧。
+    std::unordered_set<int> matched_frames;
     int sws_src_w = 0, sws_src_h = 0, sws_src_fmt = AV_PIX_FMT_NONE;
     int export_dst_w = 0, export_dst_h = 0;
     AVPixelFormat export_dst_fmt = AV_PIX_FMT_NONE;
@@ -394,12 +407,26 @@ void VideoFrameExporter::Export(const QString& url, const QString& output_dir, c
                 err_msg = QStringLiteral("解码失败: %1").arg(AvErrorString(r));
                 return DrainResult::Failed;
             }
-            decoded_index++;
-            if (frame_interval <= 1 || ((decoded_index - 1) % frame_interval) == 0) {
+            const int frame_no = ++decoded_index; // 1 基: 与产物文件名里的序号一致
+            // 三种筛选语义互斥, 优先级: 指定帧序号 > 仅关键帧 > 按间隔抽。
+            // 请求的序号是 0 基（实时「视频帧」页 # 列的口径）, 与这里的 1 基序号差 1。
+            bool pick = false;
+            if (!requested_frames.empty()) {
+                pick = requested_frames.count(frame_no - 1) > 0;
+            } else if (selection.keyframes_only) {
+                // 用解码帧的关键帧标记而不是包的 AV_PKT_FLAG_KEY: B 帧重排后
+                // 一个关键包可能带出多帧, 按帧标记才不会把整段都当关键帧。
+                pick = (frame->flags & AV_FRAME_FLAG_KEY) != 0;
+            } else {
+                pick = frame_interval <= 1 || ((frame_no - 1) % frame_interval) == 0;
+            }
+            if (pick) {
                 if (!export_one_frame(frame)) {
                     return IsCanceled() ? DrainResult::Canceled : DrainResult::Failed;
                 }
                 exported++;
+                if (!requested_frames.empty())
+                    matched_frames.insert(frame_no - 1);
             }
             if (exported % 25 == 0)
                 emit ExportProgress(exported);
@@ -476,6 +503,15 @@ void VideoFrameExporter::Export(const QString& url, const QString& output_dir, c
             canceled = (d == DrainResult::Canceled);
             failed = (d == DrainResult::Failed);
         }
+    }
+
+    // 指定帧里没出现的序号: 序号超出总帧数, 或中途被解码器丢弃。导出本身仍算成功,
+    // 只留一条诊断 —— 把"少导了几帧"报成失败会误导批量调用方。
+    if (!canceled && !requested_frames.empty() && matched_frames.size() < requested_frames.size()) {
+        LOG_WARN(QStringLiteral("指定帧导出: 请求 %1 帧, 实际导出 %2 帧（序号超出总帧数或解码时被丢弃）")
+                     .arg(static_cast<int>(requested_frames.size()))
+                     .arg(static_cast<int>(matched_frames.size()))
+                     .toStdString());
     }
 
     finish(canceled, failed);

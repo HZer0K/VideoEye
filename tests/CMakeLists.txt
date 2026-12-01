@@ -3502,6 +3502,28 @@ set_tests_properties(MainWindowE2ETests PROPERTIES
     TIMEOUT 300)
 
 # =================================================
+# 抽帧导出范围：全部帧（按间隔）/ 仅关键帧 / 指定帧序号
+#
+# 三种范围以前只有"每 N 帧导 1 张"一种。这里用 TestMediaFactory 现场生成的
+# 128x72/25fps/40 帧 H.264 样本验证: 按间隔的文件数与帧序号不变、仅关键帧是
+# 全量产物的真子集（逐字节相同）、指定帧序号只写请求的那几帧且内容与全量导出
+# 的同序号帧一致、超出总帧数的序号被跳过但整体仍以 ExportFinished 收尾。
+# 产物用 rgb（免 JPG 编码插件依赖）。链接 VideoEyePlayback 拿 VideoFrameExporter。
+# =================================================
+videoeye_add_test(test_video_frame_export
+    unit/test_video_frame_export.cpp
+)
+target_link_libraries(test_video_frame_export PRIVATE
+    VideoEyePlayback
+    videoeye_test_media_factory
+    Qt6::Core)
+# VideoEyePlayback 的阻塞打开走 winsock，Windows 上需要显式 ws2_32。
+if(WIN32)
+    target_link_libraries(test_video_frame_export PRIVATE ws2_32)
+endif()
+add_test(NAME VideoFrameExportTests COMMAND test_video_frame_export)
+
+# =================================================
 # 全局兜底超时（必须留在本文件最末尾）
 #
 # 以前只有 CorpusRobustnessTests 显式设了 TIMEOUT 300（它的解析器历史上失去过

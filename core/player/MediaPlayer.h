@@ -5,6 +5,7 @@
 #include <QString>
 #include <memory>
 #include <string>
+#include <vector>
 
 #include "core/domain/model/AnalysisFeature.h"
 #include "core/domain/model/FrameData.h" // model::PlayerState / model::StreamInfo
@@ -146,8 +147,12 @@ public:
     // 同一个输出目录、同一帧的产物文件名又相同（帧序号 + pts/毫秒时间戳后缀），
     // 并行跑会互相覆盖产物。排队请求会在旧线程真正结束的 finished 回调里自动续跑
     // （用户不必再点一次）。
+    // 抽帧范围: 默认每 frame_interval 帧导 1 帧; keyframes_only 改为「仅关键帧」,
+    // frame_indices 非空则只导这些帧序号（从 0 开始，与视频帧页 # 列一致）。
+    // 排队语义见 core/player/ExportController.h。
     void StartVideoFrameExport(const QString& output_dir, const QString& format, int jpg_quality = 90,
-                               int frame_interval = 1);
+                               int frame_interval = 1, bool keyframes_only = false,
+                               const std::vector<int>& frame_indices = {});
     // 只置取消标志并请求线程退出，**不等待**：调用方在 UI 线程，绝不能被卡住。
     void CancelVideoFrameExport();
 

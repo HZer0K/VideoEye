@@ -47,7 +47,8 @@ bool ExportController::IsMediaExportWorkerAlive() const {
 }
 
 void ExportController::StartVideoFrameExport(const QString& output_dir, const QString& format, int jpg_quality,
-                                             int frame_interval) {
+                                             int frame_interval, bool keyframes_only,
+                                             const std::vector<int>& frame_indices) {
     // 先把参数校验做完再动旧任务: 参数不合法时不该顺手打断正在跑的导出。
     if (current_url_().isEmpty()) {
         emit bus_.VideoFrameExportError("No media opened");
@@ -67,17 +68,19 @@ void ExportController::StartVideoFrameExport(const QString& output_dir, const QS
     // 两次任务写的是同一个输出目录, 同一帧的产物文件名又相同, 会互相覆盖出半新半旧的产物。
     // 这里把请求排进 pending, 等旧线程真正结束的 finished 回调续跑, 用户不必再点一次。
     if (IsFrameExportWorkerAlive()) {
-        pending_frame_export_ = PendingFrameExport{current_url_(), output_dir, format, jpg_quality, frame_interval};
+        pending_frame_export_ = PendingFrameExport{current_url_(), output_dir,     format,       jpg_quality,
+                                                   frame_interval, keyframes_only, frame_indices};
         LOG_WARN("上一次抽帧导出尚未结束, 本次请求已排队等待其退出");
         RequestStopFrameExport();
         return;
     }
 
-    StartVideoFrameExportNow(output_dir, format, jpg_quality, frame_interval);
+    StartVideoFrameExportNow(output_dir, format, jpg_quality, frame_interval, keyframes_only, frame_indices);
 }
 
 void ExportController::StartVideoFrameExportNow(const QString& output_dir, const QString& format, int jpg_quality,
-                                                int frame_interval) {
+                                                int frame_interval, bool keyframes_only,
+                                                const std::vector<int>& frame_indices) {
     // 登记到统一任务调度 (任务 ID / 取消标志 / 终态)。
     //
     // 用 BeginHandle 而不是 Begin + Token 两步：句柄要一路传到 QtWorkerOwner，
@@ -178,7 +181,8 @@ void ExportController::StartVideoFrameExportNow(const QString& output_dir, const
             return;
         }
         LOG_INFO("上一次抽帧导出已退出, 启动排队中的请求");
-        StartVideoFrameExportNow(req.output_dir, req.format, req.jpg_quality, req.frame_interval);
+        StartVideoFrameExportNow(req.output_dir, req.format, req.jpg_quality, req.frame_interval, req.keyframes_only,
+                                 req.frame_indices);
     };
 
     // 任务体抛异常时的失败闭环。以前只靠 exporter 自己的终态信号，而 Export() 一旦抛异常
@@ -203,10 +207,15 @@ void ExportController::StartVideoFrameExportNow(const QString& output_dir, const
             Qt::QueuedConnection);
     };
 
+    // 抽帧范围在这里落成 exporter 的 Selection: 只有 worker 侧才需要知道搬运细节。
+    VideoFrameExporter::Selection selection;
+    selection.keyframes_only = keyframes_only;
+    selection.frame_indices = frame_indices;
+
     auto* thread = workers_.StartWorker(
         exporter,
-        [exporter, url, output_dir, normalized_format, jpg_quality, normalized_interval]() {
-            exporter->Export(url, output_dir, normalized_format, jpg_quality, normalized_interval);
+        [exporter, url, output_dir, normalized_format, jpg_quality, normalized_interval, selection]() {
+            exporter->Export(url, output_dir, normalized_format, jpg_quality, normalized_interval, selection);
         },
         export_handle, {} /* request_stop 留空: 取消就是置上面那颗令牌，exporter 自己读它 */, clear_marks,
         on_frame_export_error);
