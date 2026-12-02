@@ -42,6 +42,14 @@ struct VisualDefectOptions {
     // 是否采集 RGB 小图（色偏检测与证据缩略图需要，成本约 +20%）
     bool capture_rgb = true;
 
+    // 启发式缺陷是否"确认"。默认 false = 标成待复核（不扣分、不改结论）。
+    //
+    // 无参考的模糊/曝光/色偏/块效应/闪烁/梳齿判定在正常素材上误报率过高（实测
+    // 见 VisualDefect.h 的 review_only 注释），所以默认只作为人工复核线索。
+    // 给需要"严格验收"的场景留一个开关：阈值按自家编码器/交付链路标定过之后，
+    // 把它置 true，这些缺陷就按原严重度进入规则扣分。
+    bool confirm_heuristic_defects = false;
+
     // ---- 黑场 ----
     double black_luma = 24.0;      // Y <= 该值算"黑像素"（兼容 limited range 的 16）
     double black_ratio = 0.95;     // 黑像素占比 >= 该值

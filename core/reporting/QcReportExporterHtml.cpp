@@ -230,6 +230,11 @@ void AppendVerdict(std::ostringstream& out, const qc::QcRunResult& run) {
     out << "  <h2>总体结论</h2>\n";
     out << "  <p class=\"score " << verdict_class << "\">" << Fixed(report.score, 1) << " / 100 — "
         << Html(report.verdict) << "</p>\n";
+    // 覆盖不全必须紧贴评分：100/100 + "通过"下面若没有这一行，读者会把一次
+    // 只跑了元数据检查的初筛当成交付验收结论。
+    if (!report.coverage_complete)
+        out << "  <p class=\"meta coverage-gap\">" << Html(report.coverage_note)
+            << "。本结论不能作为交付验收依据。</p>\n";
     out << "  <table>\n    <tr><th>指标</th><th>值</th></tr>\n";
     out << "    <tr><td>文件</td><td>" << Html(report.file_path) << "</td></tr>\n";
     out << "    <tr><td>容器格式</td><td>" << Html(report.container_format) << "</td></tr>\n";
@@ -238,6 +243,24 @@ void AppendVerdict(std::ostringstream& out, const qc::QcRunResult& run) {
     out << "    <tr><td>整体码率</td><td>" << Fixed(report.overall_bitrate_bps / 1000.0, 1) << " kbps</td></tr>\n";
     out << "    <tr><td>视频流 / 音频流</td><td>" << report.video_stream_count << " / " << report.audio_stream_count
         << "</td></tr>\n";
+    // 待复核条数：紧跟在总评后面，和"已确认的问题数"区分开，避免读者把
+    // 启发式线索当成验收结论（这批判定在正常素材上的误报率见 QcRuleDefaults）。
+    if (const int review_count = detail::VisualReviewCount(report); review_count > 0) {
+        out << "    <tr><td>画面待复核</td><td>" << review_count
+            << " 段（启发式判定，未计入评分，需人工复核）</td></tr>\n";
+    }
+    // 必检项逐项列四态：未测 / 部分覆盖 / 失败 / 通过。只给一个 "通过" 而没有这一行，
+    // 就无法解释"为什么这个文件没查到音频问题"。
+    if (!report.coverage.empty()) {
+        out << "    <tr><td>必检项</td><td>";
+        for (std::size_t i = 0; i < report.coverage.size(); ++i) {
+            if (i > 0)
+                out << " ｜ ";
+            const model::QcCoverageItem& item = report.coverage[i];
+            out << Html(model::DimensionName(item.dimension)) << " " << Html(model::ToString(item.state));
+        }
+        out << "</td></tr>\n";
+    }
     out << "    <tr><td>致命 / 错误 / 警告 / 提示</td><td>" << report.CountBySeverity(model::IssueSeverity::Critical)
         << " / " << report.CountBySeverity(model::IssueSeverity::Error) << " / "
         << report.CountBySeverity(model::IssueSeverity::Warning) << " / "

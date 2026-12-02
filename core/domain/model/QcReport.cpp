@@ -32,9 +32,46 @@ bool QcReport::HasBlockingIssue() const {
     });
 }
 
+bool QcReport::HasCoverageGap() const {
+    return std::any_of(coverage.begin(), coverage.end(),
+                       [](const QcCoverageItem& item) { return item.state != QcCoverageState::Pass; });
+}
+
+const char* ToString(QcCoverageState state) {
+    switch (state) {
+    case QcCoverageState::Pass:
+        return "通过";
+    case QcCoverageState::Partial:
+        return "部分覆盖";
+    case QcCoverageState::Untested:
+        return "未测";
+    case QcCoverageState::Failed:
+        return "失败";
+    }
+    return "未测";
+}
+
+const char* QcCoverageStateCode(QcCoverageState state) {
+    switch (state) {
+    case QcCoverageState::Pass:
+        return "pass";
+    case QcCoverageState::Partial:
+        return "partial";
+    case QcCoverageState::Untested:
+        return "untested";
+    case QcCoverageState::Failed:
+        return "failed";
+    }
+    return "untested";
+}
+
 double ComputeQcScore(const std::vector<DiagnosticIssue>& issues) {
     double penalty = 0.0;
     for (const auto& issue : issues) {
+        // 参考性条目（待复核线索）不参与扣分：它们的作用是让人去复核，
+        // 而不是替代复核。详见 DiagnosticIssue::advisory。
+        if (issue.advisory)
+            continue;
         switch (issue.severity) {
         case IssueSeverity::Critical:
             penalty += 30.0;

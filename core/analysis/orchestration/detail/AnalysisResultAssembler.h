@@ -121,8 +121,11 @@ public:
     // 必须在 color_probe 释放之后调用（部分 HDR 元数据只在解码帧上出现）
     void FinalizeColorHdr(ColorHdrAnalyzer& color_hdr, int color_video_stream_index);
     // 视觉画质 QC：必须在 FlushVisual 之后调用（EOF 残余帧已喂进分析器、缺陷段已闭合）。
-    // decoded_frames 是本次实际解码的视频帧数（维度覆盖率的"分母"）。
-    void FinalizeVisualQc(VisualDefectAnalyzer& visual_qc, int video_stream_index, int64_t decoded_frames);
+    // decoded_frames 是本次实际解码的视频帧数；decode 是解码通路的失败记账
+    // （包解不开 / 帧取样失败 + 受影响时间段）。两者一起决定维度覆盖率是否可信 ——
+    // 只看 decoded_frames 时，"少部分包解不开"会被算成 100% 覆盖。
+    void FinalizeVisualQc(VisualDefectAnalyzer& visual_qc, int video_stream_index, int64_t decoded_frames,
+                          const model::VisualDecodeStats& decode = model::VisualDecodeStats());
     // 必须在 avformat_close_input 之后调用
     void FinalizeSubtitle(SubtitleAnalyzer& subtitle_analyzer, double measured_duration);
     void FinalizeTimecode(TimecodeAnalyzer& timecode_analyzer);

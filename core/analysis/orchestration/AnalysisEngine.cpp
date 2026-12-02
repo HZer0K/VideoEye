@@ -306,8 +306,9 @@ void AnalysisEngine::Run(const std::string& file_path, const AnalysisOptions& op
     assembler.FinalizeFrameOrder(pipeline.frame_order_timelines());
     assembler.FinalizeColorHdr(pipeline.color_hdr(), pipeline.color_video_stream_index());
     // 视觉画质 QC：FlushVisual 已经跑过（EOF 残余帧入账、缺陷段闭合），这里只取快照。
+    // 解码失败记账随快照一起交出去：维度覆盖率要看"该解的帧"而不是"解出来的帧"。
     assembler.FinalizeVisualQc(pipeline.visual_qc(), pipeline.visual_video_stream_index(),
-                               pipeline.visual_frames_decoded());
+                               pipeline.visual_frames_decoded(), pipeline.visual_decode_stats());
     assembler.FinalizeSubtitle(pipeline.subtitle(), measured_duration);
     assembler.FinalizeTimecode(pipeline.timecode());
     assembler.FinalizeAuxData(pipeline.aux_data());

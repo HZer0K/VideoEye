@@ -213,6 +213,11 @@ if(VIDEOEYE_PYTHON_EXE)
     # 真值列被抄错 / 白名单失效 / 宏观守护被逐行判红淹没，都要精确判红。
     add_test(NAME CorpusFormatGateSelfTests
              COMMAND ${VIDEOEYE_PYTHON_EXE} ${CMAKE_CURRENT_SOURCE_DIR}/../scripts/test_corpus_format_gate.py)
+    # 视觉 QC 标定报表的判别力自测：硬判定 / 待复核不能混算、分母只算有视频流的样本、
+    # 问题明细必须跟本次运行同名。最后一条是踩过的坑 —— 所有批次共用一个 CSV，跑第二次
+    # 覆盖第一次，做"修复前 / 修复后"对照时把后一次的规则统计贴到前一次上，数字看不出异常。
+    add_test(NAME VisualQcCalibrateSelfTests
+             COMMAND ${VIDEOEYE_PYTHON_EXE} ${CMAKE_CURRENT_SOURCE_DIR}/../scripts/test_visual_qc_calibrate.py)
     # ⚠️ 这几个脚本测试都靠「VIDEOEYE_ROOT 或当前目录」当仓库根（见各脚本顶部
     # ROOT = os.environ.get("VIDEOEYE_ROOT") or os.getcwd()）。WORKING_DIRECTORY 已经
     # 钉在源码根，但开发者 shell 里万一 export 了一个**过时**的 VIDEOEYE_ROOT（旧 checkout），
@@ -245,7 +250,8 @@ if(VIDEOEYE_PYTHON_EXE)
                          TestSummaryReadmeCheck TestSummarySelfTests
                          CorpusSemanticGateSelfTests
                          CorpusDefectGateSelfTests
-                         CorpusFormatGateSelfTests PROPERTIES
+                         CorpusFormatGateSelfTests
+                         VisualQcCalibrateSelfTests PROPERTIES
         ENVIRONMENT "PYTHONIOENCODING=utf-8;PYTHONUTF8=1")
 else()
     message(STATUS "未找到 python，跳过分层规则测试（CI 与 pre-commit 仍会跑）")
@@ -969,6 +975,18 @@ videoeye_add_test(test_visual_qc_rules
 )
 target_link_libraries(test_visual_qc_rules PRIVATE VideoEyeQcRules)
 add_test(NAME VisualQcRulesTests COMMAND test_visual_qc_rules)
+
+# =================================================
+# 测试 10c：总评的「必检项覆盖」口径
+# 说明: 规则引擎跳过没执行的维度是对的，但快速模板把音频/画质 QC 关掉后照样
+#       能出 100/100（通过）。这条门钉住"覆盖不全不能是验收通过"，并且
+#       执行了且达标时不得凭空降级。用空规则集隔离覆盖判定本身。
+# =================================================
+videoeye_add_test(test_qc_coverage_verdict
+    unit/test_qc_coverage_verdict.cpp
+)
+target_link_libraries(test_qc_coverage_verdict PRIVATE VideoEyeQcRules)
+add_test(NAME QcCoverageVerdictTests COMMAND test_qc_coverage_verdict)
 
 # =================================================
 # 测试 11：MP4/fMP4 容器一致性 (Mp4SampleTableAnalyzer 的纯逻辑校验)

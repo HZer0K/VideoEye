@@ -28,6 +28,14 @@ std::string QcReportExporter::BuildText(const QcExportBundle& bundle) {
     out << "生成时间: " << report.generated_at << "\n";
     out << "分析耗时: " << Fixed(run.elapsed_ms, 0) << " ms\n";
     out << "评分: " << Fixed(report.score, 1) << " / 100 (" << report.verdict << ")\n";
+    // 必检项没查全时必须写在评分旁边：只留一个 100/100 和"通过"，读者没有任何线索
+    // 知道音频/画质根本没跑过。
+    if (!report.coverage_complete)
+        out << "覆盖: " << report.coverage_note << "\n";
+    // 画面待复核条数：与评分分开写，避免读者把"待复核"当成已确认的缺陷。
+    const int visual_review_count = detail::VisualReviewCount(report);
+    if (visual_review_count > 0)
+        out << "画面待复核: " << visual_review_count << " 段（启发式判定，未计入评分）\n";
     // 五个完整性标志分开落（PDF 正文直接复用 BuildText，所以自动同源）。
     // 下面的「注意 / 错误」是给人的解释性文案，不能替代这行可解析的事实。
     out << detail::IntegrityLineText(detail::ReadIntegrityFacts(bundle)) << "\n";

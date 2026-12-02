@@ -80,6 +80,19 @@ inline std::string CsvField(const std::string& text) {
     return out;
 }
 
+// 画面待复核条数：visual.review 这条规则展开出来的问题数。
+//
+// 三个格式（TXT / CSV / JSON）都要写这一项，实现放一处，免得某个格式漏掉之后
+// "同一份结论换个导出格式就少一条事实"。COUNT 与评分无关 —— 待复核不参与扣分。
+inline int VisualReviewCount(const model::QcReport& report) {
+    int count = 0;
+    for (const model::DiagnosticIssue& issue : report.issues) {
+        if (issue.rule_id == "visual.review")
+            ++count;
+    }
+    return count;
+}
+
 inline bool WriteUtf8File(const std::string& path, const std::string& content) {
     std::ofstream file(ToNativePath(path), std::ios::binary);
     if (!file.is_open()) {

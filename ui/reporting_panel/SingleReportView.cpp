@@ -78,10 +78,14 @@ void SingleReportView::ShowResult(const qc::QcRunResult& result) {
     verdict_label_->setText(QString::number(result.report.score, 'f', 1) + " / 100  " +
                             QString::fromStdString(result.report.verdict));
     // 用主题色而不是浅色主题时代的硬编码色：#b3261e 在 #0D1117 上对比度仅约 2.9:1。
-    const QString color = (result.report.score >= 90.0)   ? QString::fromLatin1(theme::color::kSuccess)
-                          : (result.report.score >= 70.0) ? QString::fromLatin1(theme::color::kWarning)
-                                                          : QString::fromLatin1(theme::color::kDanger);
+    // 覆盖不全时一律用警告色：分数（哪怕 100）只代表"已查的部分没问题"，
+    // 用成功色会把初筛读成交付验收通过。
+    const QString color = !result.report.coverage_complete ? QString::fromLatin1(theme::color::kWarning)
+                          : (result.report.score >= 90.0)  ? QString::fromLatin1(theme::color::kSuccess)
+                          : (result.report.score >= 70.0)  ? QString::fromLatin1(theme::color::kWarning)
+                                                           : QString::fromLatin1(theme::color::kDanger);
     verdict_label_->setStyleSheet(QStringLiteral("color: %1;").arg(color));
+    verdict_label_->setToolTip(QString::fromStdString(result.report.coverage_note));
     issue_count_label_->setText(tr("致命 %1 ｜ 错误 %2 ｜ 警告 %3 ｜ 提示 %4")
                                     .arg(result.report.CountBySeverity(model::IssueSeverity::Critical))
                                     .arg(result.report.CountBySeverity(model::IssueSeverity::Error))

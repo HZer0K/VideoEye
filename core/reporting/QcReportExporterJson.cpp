@@ -63,6 +63,10 @@ JsonValue BuildIssueObject(const model::DiagnosticIssue& issue) {
     object.Set("metric_value", JNumber(issue.metric_value));
     object.Set("threshold", JNumber(issue.threshold));
     object.Set("occurrence_count", JNumber(static_cast<double>(issue.occurrence_count)));
+    // advisory=true 表示这条不计分（待复核线索）。导出必须带上：否则下游看到
+    // 一条 Info 却算不出 score 为什么不掉，只能怀疑是分数算错了。
+    if (issue.advisory)
+        object.Set("advisory", JsonValue(true));
     return object;
 }
 
@@ -110,6 +114,35 @@ JsonValue BuildRuleObject(const model::QcRule& rule) {
     object.Set("description", JText(rule.description));
     object.Set("suggestion", JText(rule.suggestion));
     return object;
+}
+
+// 必检项覆盖（summary 的一部分）。
+//
+// 与顶层 dimensions 表的区别：dimensions 是"所有维度各自跑到什么程度"的完整
+// 证据表，这里是**交付验收口径**的收敛 —— 只回答"这个文件该查的项查了没有"，
+// 并且已经翻成四态（pass/partial/untested/failed）。快速模板关掉音频/画质 QC 时，
+// 没有这个字段，下游只能看到一个 100 分 + "通过"。
+JsonValue BuildCoverageObject(const model::QcReport& report) {
+    JsonValue node = JsonValue::MakeObject();
+    node.Set("complete", JsonValue(report.coverage_complete));
+    if (!report.coverage_note.empty())
+        node.Set("note", JText(report.coverage_note));
+    JsonValue items = JsonValue::MakeArray();
+    for (const model::QcCoverageItem& item : report.coverage) {
+        JsonValue entry = JsonValue::MakeObject();
+        entry.Set("dimension", JText(model::DimensionCode(item.dimension)));
+        entry.Set("name", JText(model::DimensionName(item.dimension)));
+        entry.Set("state", JText(model::QcCoverageStateCode(item.state)));
+        entry.Set("state_text", JText(model::ToString(item.state)));
+        // 没有覆盖率信息时缺省：落 0 会被读成"覆盖 0%"，实际语义是"总量未知"。
+        if (item.coverage_ratio >= 0.0)
+            entry.Set("coverage_ratio", JNumber(item.coverage_ratio));
+        if (!item.reason.empty())
+            entry.Set("reason", JText(item.reason));
+        items.PushBack(entry);
+    }
+    node.Set("items", items);
+    return node;
 }
 
 // 证据与覆盖状态表（阶段 5）。每个维度一行，报告读者据此判断
@@ -1058,6 +1091,12 @@ std::string QcReportExporter::BuildJson(const QcExportBundle& bundle) {
     counts.Set("warning", JNumber(static_cast<double>(report.CountBySeverity(model::IssueSeverity::Warning))));
     counts.Set("info", JNumber(static_cast<double>(report.CountBySeverity(model::IssueSeverity::Info))));
     summary.Set("issue_counts", counts);
+    // 画面待复核条数：无参考启发式判定（模糊/曝光/色偏/花屏/闪烁）只做人工复核线索，
+    // 不扣分、不影响 verdict（见 QcRuleDefaults 的 visual.review）。单独落一项，
+    // 是为了让下游能"只看待复核清单"而不必翻 issues 数组按 rule_id 过滤。
+    summary.Set("visual_review_count", JNumber(static_cast<double>(detail::VisualReviewCount(report))));
+    // 必检项覆盖：与 verdict 同级，因为"结论能不能当验收依据"正是它决定的。
+    summary.Set("coverage", BuildCoverageObject(report));
     root.Set("summary", summary);
 
     JsonValue issues = JsonValue::MakeArray();

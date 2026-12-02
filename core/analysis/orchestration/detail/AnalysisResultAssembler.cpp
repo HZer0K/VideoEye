@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
 #include <string>
 #include <utility>
 
@@ -35,6 +36,13 @@ struct DimensionContext {
     // 桶算出来的实测时长（没有容器时长时的唯一可信参照），只有码率/GOP 维度用
     double measured_duration = 0.0;
 };
+
+// 秒数保留两位小数（"12.30 s"）：受影响片段只需要定位到 10ms，位数再多没有意义。
+std::string FormatSeconds(double seconds) {
+    char buf[32];
+    std::snprintf(buf, sizeof(buf), "%.2f s", seconds);
+    return std::string(buf);
+}
 
 // 主音轨静音段与 [start, end] 的重叠时长（秒）。
 //
@@ -325,8 +333,26 @@ DimensionStatus BuildVisualQualityStatus(const DimensionContext& ctx) {
     status.stream_indices.push_back(ctx.result.primary_video_stream_index);
     status.scope_unit = "帧";
     status.units_scanned = report.analyzed_frames;
-    status.units_total = report.total_frames > 0 ? report.total_frames : report.analyzed_frames;
-    status.has_coverage = report.total_frames > 0;
+    // 分母不能只用"这次实际解码出多少帧"：解码中途解不开的包会让解码帧数一起变小，
+    // 于是"丢了 8% 的帧"照样算出 100% 覆盖。优先用「实测时长 × 实测帧率」推出
+    // 本该解出多少帧；推不出来（无帧率 / 时长未知 / 裸流）才退回解码帧数。
+    int64_t expected_frames = 0;
+    {
+        const model::StreamDigest* video = ctx.result.FirstVideoStream();
+        // 时长优先取**视频流自己的**时长：容器时长取的是最长轨，视频 60s + 音频 62s
+        // 的文件用 62s 乘帧率会把应解帧数算大 3%，正常文件也会被判成"覆盖不全"。
+        // 其次用桶算出的实测时长，最后才退回容器声明时长。
+        double duration = (video != nullptr && video->duration_seconds > 0.0) ? video->duration_seconds : 0.0;
+        if (duration <= 0.0)
+            duration = ctx.measured_duration;
+        if (duration <= 0.0)
+            duration = ctx.result.duration_seconds;
+        if (video != nullptr && video->avg_fps > 0.0 && duration > 0.0)
+            expected_frames = static_cast<int64_t>(video->avg_fps * duration + 0.5);
+    }
+    const int64_t decoded_frames = report.total_frames > 0 ? report.total_frames : 0;
+    status.units_total = std::max(expected_frames, decoded_frames);
+    status.has_coverage = status.units_total > 0;
     if (status.has_coverage && status.units_total > 0) {
         status.coverage_ratio =
             std::min(1.0, static_cast<double>(status.units_scanned) / static_cast<double>(status.units_total));
@@ -338,12 +364,48 @@ DimensionStatus BuildVisualQualityStatus(const DimensionContext& ctx) {
     // 而"检出 3 条 Error 冻结"恰恰是扫描**成功**给出的结论 —— 把缺陷数塞进 failures 会让
     // MarkConclusive 把维度判成"结论不可用"，报告出现"已逐帧扫完全片、检出严重缺陷、
     // 结论却不可作通过用"这种自相矛盾的表述。缺陷数量留在 notes，能否通过由规则层回答。
-    if (status.has_coverage && status.coverage_ratio < 0.99) {
+    const int64_t decode_failures = report.decode.packets_failed + report.decode.frames_failed;
+    status.failures = decode_failures;
+
+    std::string decode_gap_text;
+    if (decode_failures > 0) {
+        decode_gap_text = "有 " + std::to_string(report.decode.packets_failed) + " 个包解码失败、" +
+                          std::to_string(report.decode.frames_failed) + " 帧取样失败";
+        if (report.decode.first_failure_seconds >= 0.0) {
+            decode_gap_text += "（首个在 " + FormatSeconds(report.decode.first_failure_seconds) + "，最后在 " +
+                               FormatSeconds(report.decode.last_failure_seconds) + "）";
+        }
+    }
+
+    // 覆盖率的分母来自「时长 × 帧率」，本身是估算值：容器时长常比视频轨长（音轨尾部），
+    // 帧率也常是标称值（写 24 实际 23.976）。实测 150 个合法样本里有 6 个落在 96.6%~98.7%，
+    // 全部零解码失败 —— 那是估算误差，不是"有帧没看过"。所以三件事分开判：
+    //   1) 抽样：analyzed < decoded —— 本来就没打算逐帧看，必须 Partial；
+    //   2) 解码失败：有证据的缺口，必须 Partial 并写明受影响时间段；
+    //   3) 仅帧数缺口：只有缺口大到估算误差解释不了（>10%）才降级。
+    const double sampled_ratio =
+        decoded_frames > 0 ? static_cast<double>(report.analyzed_frames) / static_cast<double>(decoded_frames) : 1.0;
+    const double decoded_ratio =
+        status.units_total > 0 ? static_cast<double>(decoded_frames) / static_cast<double>(status.units_total) : 1.0;
+    constexpr double kUnexplainedDeficit = 0.10;
+
+    if (status.has_coverage && sampled_ratio < 0.99) {
         status.capability = AnalysisCapability::Partial;
-        status.failure_reason = "按 " + std::to_string(report.analyzed_frames) + "/" +
-                                std::to_string(report.total_frames) + " 帧抽样分析（覆盖 " +
-                                std::to_string(static_cast<int>(status.coverage_ratio * 100.0)) +
+        status.failure_reason = "按 " + std::to_string(report.analyzed_frames) + "/" + std::to_string(decoded_frames) +
+                                " 帧抽样分析（覆盖 " + std::to_string(static_cast<int>(status.coverage_ratio * 100.0)) +
                                 "%），未逐帧检查全片画面";
+    } else if (decode_failures > 0) {
+        // 覆盖率看着是满的，但有包根本没解出来：受影响片段是"没看过"而不是"没问题"，
+        // 这一维度的结论必须降成部分覆盖，并写明落在哪一段。
+        status.capability = AnalysisCapability::Partial;
+        status.failure_reason = decode_gap_text + "，受影响片段未参与画面分析";
+    } else if (decoded_ratio < 1.0 - kUnexplainedDeficit) {
+        // 没有任何解码错误，却少了一成以上的帧：那就不是帧率/时长取整能解释的了。
+        status.capability = AnalysisCapability::Partial;
+        status.failure_reason = "按视频时长与帧率应解 " + std::to_string(status.units_total) + " 帧，实际解出 " +
+                                std::to_string(decoded_frames) + " 帧（缺口 " +
+                                std::to_string(static_cast<int>((1.0 - decoded_ratio) * 100.0)) +
+                                "%），且没有解码错误记账，缺口原因未知";
     } else {
         status.capability = AnalysisCapability::Supported;
     }
@@ -929,14 +991,16 @@ void AnalysisResultAssembler::FinalizeColorHdr(ColorHdrAnalyzer& color_hdr, int 
 }
 
 void AnalysisResultAssembler::FinalizeVisualQc(VisualDefectAnalyzer& visual_qc, int video_stream_index,
-                                               int64_t decoded_frames) {
+                                               int64_t decoded_frames, const model::VisualDecodeStats& decode) {
     if (!options_.analyze_visual_qc || video_stream_index < 0)
         return;
     result_.visual_qc = visual_qc.Snapshot();
     // Snapshot() 不知道"送进来多少帧"与"有效画面区域"（那是管线侧的事实），这里补齐。
-    // total_frames 是维度覆盖率的分母：缺了它 BuildVisualQualityStatus 只能不给覆盖率。
+    // total_frames 是维度覆盖率的分母之一：缺了它 BuildVisualQualityStatus 只能不给覆盖率。
     result_.visual_qc.total_frames = static_cast<int>(decoded_frames);
     result_.visual_qc.effective_area = visual_qc.EffectiveArea();
+    // 解码失败记账同样来自管线：包解不开的片段是"没看过"，不是"没问题"。
+    result_.visual_qc.decode = decode;
     if (result_.visual_qc.duration_seconds <= 0.0 && result_.duration_seconds > 0.0)
         result_.visual_qc.duration_seconds = result_.duration_seconds;
 
@@ -944,7 +1008,36 @@ void AnalysisResultAssembler::FinalizeVisualQc(VisualDefectAnalyzer& visual_qc, 
     // 停格"降级为 Info —— 与实时路径 audio_silent 的语义一致，并且 Info 不参与
     // visual.* 规则（见 QcRuleEngineCheckVideo）。没有音频流/音频没跑过时无从判断，
     // 保持原判（宁可报出来）。
+    //
+    // 但静音只能当**辅助证据**：片中的冻结配合同步静音，恰恰是"音画同时中断"
+    // 最典型的样子（编码器/封装一起丢了这一段），一律降成 Info 会把真实故障洗白。
+    // 所以只有落在片头/片尾窗口里的静音冻结才按停格降级，片中保留原判并注明原因。
+    const double media_duration =
+        result_.duration_seconds > 0.0 ? result_.duration_seconds : result_.visual_qc.duration_seconds;
+    constexpr double kHeadWindowSeconds = 2.0;
+    constexpr double kTailWindowSeconds = 3.0;
+
+    // 片头/片尾的黑场是正常呈现（淡入淡出、黑场起幅、纯黑台标定版），不是缺陷。
+    // 实测：dvd.mpeg 开头 11.92s 全黑、logos1p.fmv 2.6s 纯黑台标，都属于素材本身的
+    // 起幅/收尾，和"片中丢了一段内容"完全不是一回事。窗口内的黑场降为 Info
+    // （与 letterbox/pillarbox 同级：只是要让人知道，不参与扣分）。
+    int head_tail_black_downgraded = 0;
+    for (model::VisualDefect& defect : result_.visual_qc.defects) {
+        if (defect.type != model::VisualDefectType::BlackFrame || media_duration <= 0.0)
+            continue;
+        const bool at_head = defect.start_seconds <= kHeadWindowSeconds;
+        const bool at_tail = defect.end_seconds >= media_duration - kTailWindowSeconds;
+        if ((!at_head && !at_tail) || defect.severity == model::VisualDefectSeverity::Info)
+            continue;
+        defect.severity = model::VisualDefectSeverity::Info;
+        if (!defect.description.empty())
+            defect.description += "；";
+        defect.description += "位于片头/片尾，按正常起幅/收尾处理，不计入缺陷规则";
+        ++head_tail_black_downgraded;
+    }
+
     int silent_freeze_downgraded = 0;
+    int silent_freeze_kept = 0;
     if (result_.audio_qc.analyzed && result_.audio_qc.has_audio) {
         for (model::VisualDefect& defect : result_.visual_qc.defects) {
             if (defect.type != model::VisualDefectType::FreezeFrame)
@@ -955,11 +1048,20 @@ void AnalysisResultAssembler::FinalizeVisualQc(VisualDefectAnalyzer& visual_qc, 
             const double silent = SilentOverlapSeconds(result_.audio_qc, defect.start_seconds, defect.end_seconds);
             if (silent < duration * 0.9)
                 continue;
+            const bool at_head = defect.start_seconds <= kHeadWindowSeconds;
+            const bool at_tail = media_duration > 0.0 && defect.end_seconds >= media_duration - kTailWindowSeconds;
+            if (!at_head && !at_tail) {
+                if (!defect.description.empty())
+                    defect.description += "；";
+                defect.description += "主音轨在该时段同样静音，可能是音画同时中断，保留原判";
+                ++silent_freeze_kept;
+                continue;
+            }
             if (defect.severity != model::VisualDefectSeverity::Info) {
                 defect.severity = model::VisualDefectSeverity::Info;
                 if (!defect.description.empty())
                     defect.description += "；";
-                defect.description += "主音轨在该时段静音，按片尾/停格处理，不计入缺陷规则";
+                defect.description += "主音轨在该时段静音，按片头/片尾停格处理，不计入缺陷规则";
                 ++silent_freeze_downgraded;
             }
         }
@@ -971,6 +1073,11 @@ void AnalysisResultAssembler::FinalizeVisualQc(VisualDefectAnalyzer& visual_qc, 
              std::to_string(result_.visual_qc.defects.size()) + " 条" +
              (silent_freeze_downgraded > 0
                   ? "（其中 " + std::to_string(silent_freeze_downgraded) + " 条冻结因主音轨静音降级为提示）"
+                  : "") +
+             (silent_freeze_kept > 0 ? "（" + std::to_string(silent_freeze_kept) + " 条片中静音冻结保留原判）" : "") +
+             (decode.packets_failed > 0 || decode.frames_failed > 0
+                  ? "（解码失败 " + std::to_string(decode.packets_failed) + " 包 / " +
+                        std::to_string(decode.frames_failed) + " 帧）"
                   : ""));
 }
 

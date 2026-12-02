@@ -1159,6 +1159,19 @@ if(VIDEOEYE_BUILD_ANALYSIS_BENCHMARK)
 endif()
 
 # ============================================================
+# 视觉 QC 阈值标定探针（离线 / 人工跑）
+#
+# 视觉缺陷（模糊 / 曝光 / 色偏 / 冻结）的阈值是常数，要拿真实素材的指标分布
+# 校对才有依据。探针逐帧落盘指标与缺陷明细，由 scripts/visual_qc_calibrate.py
+# 统计"正常素材的误报率"与"触发值相对阈值的余量"。需要外部语料树与整段解码
+# 时间，PR 流程不跑。默认 OFF。
+# ============================================================
+option(VIDEOEYE_BUILD_VISUAL_QC_PROBE "构建视觉 QC 阈值标定探针（需要外部语料树）" OFF)
+if(VIDEOEYE_BUILD_VISUAL_QC_PROBE)
+    add_subdirectory(tools/visual_qc_probe)
+endif()
+
+# ============================================================
 # fuzz 入口（阶段 3.3）
 #
 # 独立于 BUILD_TESTING：libFuzzer 不需要 GTest，也不该被"跑不跑单测"这一个

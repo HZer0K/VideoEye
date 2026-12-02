@@ -56,12 +56,22 @@ struct IssueFactory {
     model::DiagnosticIssue operator()(double value, const std::string& detail,
                                       model::TimeRange range = model::TimeRange::Global(), int stream_index = -1,
                                       int occurrences = 1) const {
+        return WithSeverity(rule.severity, value, detail, range, stream_index, occurrences);
+    }
+
+    // 保留原始严重度的装配入口。规则模板给的是"这条规则命中时的默认级别"，
+    // 但有些规则承载的是**同一份事实的不同级别**（例如 visual.defects_severe 要
+    // 同时表达 Error 与 Critical 的画面缺陷）。这类规则不能把 Critical 一律压成
+    // 模板里的 Error —— 否则致命缺陷永远无法把结论打到"不通过"。
+    model::DiagnosticIssue WithSeverity(model::IssueSeverity severity, double value, const std::string& detail,
+                                        model::TimeRange range = model::TimeRange::Global(), int stream_index = -1,
+                                        int occurrences = 1) const {
         model::DiagnosticIssue issue;
         issue.rule_id = rule.id;
         issue.title = rule.name;
         issue.detail = detail;
         issue.suggestion = rule.suggestion;
-        issue.severity = rule.severity;
+        issue.severity = severity;
         issue.category = rule.category;
         issue.range = range;
         issue.stream_index = stream_index;

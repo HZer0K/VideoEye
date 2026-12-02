@@ -68,12 +68,36 @@ struct VisualDefect {
     // 当时用的阈值。写进报告，方便事后复核"为什么这条算缺陷"。
     double threshold = kQualityNoValue;
 
+    // 待复核：无参考启发式判定的缺陷（模糊 / 曝光 / 色偏 / 块效应 / 闪烁 / 梳齿 /
+    // 非逐像素一致的冻结）在正常素材上的误报率过高，单独不足以判定"素材不合格"。
+    //
+    // 2026-12-02 用 150 个合法样本实测（build/_recheck_test 的 visual_qc_probe）：
+    // 模糊命中 53/90、冻结 53/90、色偏 23/90、欠曝 19/90、块效应 15/90；结论分布
+    // 7 通过 / 71 警告 / 70 不通过 —— 直接当验收依据等于把所有素材判成有问题。
+    //
+    // 置位后：规则层只把它汇总成「画面待复核」提示，不扣分、不影响结论；
+    // 逐条明细仍在「画质 QC」页与报告里，供人工复核 / 后续按编码器标定阈值。
+    // 关闭方式是 VisualDefectOptions::confirm_heuristic_defects（逐包标定后再开）。
+    bool review_only = false;
+
     std::string description; // 中文简述，含关键数值
     EvidenceFrame evidence;  // 可能为空（未采样到 / 采样时 rgb 关闭）
 
     double DurationSeconds() const {
         return end_seconds - start_seconds;
     }
+};
+
+// 解码通路记账。
+//
+// 覆盖率的分母必须是"这段素材本该解码出多少帧"，而不是"这次实际解出来多少帧"：
+// 用后者时，只要少部分包解不开，其余帧全部分析完覆盖率仍然能算成 100%，
+// 于是"解码中途丢了 8% 的帧"在报告里看起来和"逐帧看完"一样可信。
+struct VisualDecodeStats {
+    int64_t packets_failed = 0;          // 送进解码器、重试后仍失败的包
+    int64_t frames_failed = 0;           // 解出来了但降采样/取样失败的帧
+    double first_failure_seconds = -1.0; // 首个失败时间点（<0 = 没有失败）
+    double last_failure_seconds = -1.0;  // 最后一个失败时间点
 };
 
 // 一段素材的视觉缺陷报告。
@@ -88,6 +112,8 @@ struct VisualDefectReport {
     int analyzed_frames = 0; // 真正参与分析的采样帧数
     int dropped_frames = 0;  // 因队列满被丢弃的帧数（实时播放压力大的证据）
     int total_frames = 0;    // 送进来的帧数（含被抽样跳过的）
+    // 解码/取样失败与受影响时间段（离线与实时共用；实时路径可以留默认值）
+    VisualDecodeStats decode;
     double duration_seconds = 0.0;
     bool analyzed = false;
     // 指标 / 缺陷超过上限被静默截断时置位，报告据此提示"结果不完整"

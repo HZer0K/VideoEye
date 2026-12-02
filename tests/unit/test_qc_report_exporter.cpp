@@ -356,6 +356,43 @@ TEST(QcReportExporterTest, JsonSchemaIsStable) {
     std::filesystem::remove(path, ec);
 }
 
+// 必检项覆盖必须落盘。快速档关掉音频/画质 QC 时，summary 里只有一个 100 分 +
+// "通过"，下游（CI / 落库 / 人工复核）无法区分"查过且没问题"与"根本没查"。
+TEST(QcReportExporterTest, JsonSummaryCarriesCoverageGaps) {
+    QcExportBundle bundle = MakeBundle(0);
+    videoeye::model::QcCoverageItem visual;
+    visual.dimension = videoeye::model::AnalysisDimension::VisualQuality;
+    visual.state = videoeye::model::QcCoverageState::Untested;
+    visual.reason = "画质 QC 选项已关闭";
+    bundle.run.report.coverage.push_back(visual);
+    bundle.run.report.coverage_complete = false;
+    bundle.run.report.coverage_note = "必检项 画质 QC 未测：画质 QC 选项已关闭";
+    bundle.run.report.verdict = "初筛通过·覆盖不全";
+
+    const std::string path = std::filesystem::temp_directory_path().string() + "/videoeye_qc_coverage_test.json";
+    ASSERT_TRUE(QcReportExporter::ExportJson(path, bundle));
+
+    JsonValue root;
+    std::string err;
+    ASSERT_TRUE(JsonParse(ReadWholeFile(path), root, &err)) << err;
+    const JsonValue* summary = root.Find("summary");
+    ASSERT_NE(summary, nullptr);
+    EXPECT_EQ(summary->Find("verdict")->StringValueOr(""), "初筛通过·覆盖不全");
+
+    const JsonValue* coverage = summary->Find("coverage");
+    ASSERT_NE(coverage, nullptr) << "summary.coverage 缺失，覆盖不全的信息就落不了盘";
+    EXPECT_FALSE(coverage->Find("complete")->BoolValueOr(true));
+    EXPECT_EQ(coverage->Find("note")->StringValueOr(""), "必检项 画质 QC 未测：画质 QC 选项已关闭");
+    const JsonValue* items = coverage->Find("items");
+    ASSERT_NE(items, nullptr);
+    ASSERT_EQ(items->Size(), 1u);
+    EXPECT_EQ(items->Items()[0].Find("state")->StringValueOr(""), "untested");
+    EXPECT_EQ(items->Items()[0].Find("dimension")->StringValueOr(""), "visual_quality");
+
+    std::error_code ec;
+    std::filesystem::remove(path, ec);
+}
+
 TEST(QcReportExporterTest, EmptyIssuesStillExportsHeader) {
     const std::string path = std::filesystem::temp_directory_path().string() + "/videoeye_qc_export_empty_test.csv";
     ASSERT_TRUE(QcReportExporter::ExportCsv(path, MakeBundle(0)));

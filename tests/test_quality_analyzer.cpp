@@ -1,5 +1,6 @@
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -205,6 +206,54 @@ private:
     AVFrame* frame_ = nullptr;
 };
 
+// pal8（调色板）帧：像素是索引，颜色在 data[1] 的 256*4 字节调色板里。
+//
+// 立这条的原因是一次真实崩溃：FATE 的 chronomaster-dfa 样本（pal8 320x200）
+// 在标准档分析时必现段错误。块效应探针要按分量平面裁剪，而调色板不是分量平面，
+// 于是 src[1] 被留成空指针交给 sws_scale —— 整帧路径把 frame->data 原样传进去，
+// 所以只有"裁剪"这条路径会踩到。
+class PalFrameGuard {
+public:
+    PalFrameGuard(int width, int height) : frame_(av_frame_alloc()) {
+        if (!frame_)
+            return;
+        frame_->format = AV_PIX_FMT_PAL8;
+        frame_->width = width;
+        frame_->height = height;
+        if (av_frame_get_buffer(frame_, 32) < 0) {
+            av_frame_free(&frame_);
+            return;
+        }
+        if (av_frame_make_writable(frame_) < 0) {
+            av_frame_free(&frame_);
+            return;
+        }
+        // 灰度调色板 + 4x4 棋盘索引：既有高频边缘（能算清晰度），又不会整屏同色。
+        for (int i = 0; i < 256; ++i) {
+            frame_->data[1][i * 4 + 0] = static_cast<uint8_t>(i);
+            frame_->data[1][i * 4 + 1] = static_cast<uint8_t>(i);
+            frame_->data[1][i * 4 + 2] = static_cast<uint8_t>(i);
+            frame_->data[1][i * 4 + 3] = 255;
+        }
+        for (int y = 0; y < height; ++y) {
+            uint8_t* dst = frame_->data[0] + y * frame_->linesize[0];
+            for (int x = 0; x < width; ++x)
+                dst[x] = static_cast<uint8_t>(((x / 4) + (y / 4)) % 2 ? 235 : 20);
+        }
+    }
+
+    ~PalFrameGuard() {
+        av_frame_free(&frame_);
+    }
+
+    AVFrame* get() const {
+        return frame_;
+    }
+
+private:
+    AVFrame* frame_ = nullptr;
+};
+
 // limited range（MPEG）的合法峰值白 235 必须在采样后仍是 235。
 // 若 sws 把 limited 展开成 full，235 会变成 255，曝光判定就会把白底/标题卡
 // 误报成削波 —— 这条用例就是那个口径错位的回归。
@@ -274,6 +323,23 @@ TEST(QualityAnalyzerTest, BuildSampleToneMapsPqFrame) {
     // 色调映射输出是 full range（0..255），limited_range 必须同步改掉，
     // 否则曝光阈值会继续按 236/252 卡一条 0..255 的信号
     EXPECT_FALSE(sample.limited_range);
+}
+
+// pal8 帧走裁剪路径（块效应探针）时不能把调色板指针丢掉。
+// 丢了就是 sws_scale 读空 src[1] —— FATE 的 chronomaster-dfa 样本会稳定段错误。
+TEST(QualityAnalyzerTest, PalettedFrameKeepsPaletteOnCroppedProbe) {
+    PalFrameGuard frame(64, 48);
+    ASSERT_NE(frame.get(), nullptr);
+
+    videoeye::model::FrameSample sample;
+    std::string error;
+    ASSERT_TRUE(videoeye::QualityAnalyzer::BuildSample(frame.get(), 64, 32, true, sample, error, true)) << error;
+    EXPECT_EQ(sample.width, 64);
+    EXPECT_FALSE(sample.block_probes.empty()) << "块效应探针（裁剪路径）没有产出：调色板没传进去";
+    // 调色板被正确使用的话，棋盘图案换出来仍有明暗对比；调色板丢失时这里会是
+    // 一片常量（或者干脆崩在 sws 读空调色板上）。
+    const auto [lo, hi] = std::minmax_element(sample.gray.begin(), sample.gray.end());
+    EXPECT_LT(*lo, *hi) << "灰度图没有对比度，说明调色板没有被应用";
 }
 
 } // namespace

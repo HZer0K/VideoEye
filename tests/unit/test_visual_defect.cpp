@@ -355,6 +355,45 @@ TEST(VisualDefectAnalyzer, BlurSegmentIsReportedForBlurredClip) {
     EXPECT_GE(CountType(a.defects(), VisualDefectType::Blur), 1);
 }
 
+// 模糊/曝光/色偏/块效应这类无参考判定必须标成"待复核"。
+// 依据：2026-12-02 用 150 个合法样本实测，模糊命中 53/90、色偏 23/90、欠曝 19/90；
+// 直接计入扣分会让 94% 的合法素材变成"警告/不通过"。
+TEST(VisualDefectAnalyzer, HeuristicDefectsAreReviewOnlyByDefault) {
+    VisualDefectOptions opt;
+    opt.sample_fps = 4.0;
+    VisualDefectAnalyzer a;
+    a.Reset(opt);
+
+    const auto blurred = Blur(Sharp(5), 1, 3);
+    std::vector<std::pair<double, std::vector<uint8_t>>> frames;
+    for (double t = 0.0; t < 3.0; t += 0.25)
+        frames.emplace_back(t, blurred);
+    FeedSequence(a, 4.0, frames);
+    a.Flush(3.0);
+
+    ASSERT_EQ(CountType(a.defects(), VisualDefectType::Blur), 1);
+    // 按类型取，不假设顺序：同一串帧还可能顺带产出别的缺陷（曝光/闪烁）。
+    const auto blur_of =
+        [](const std::vector<videoeye::model::VisualDefect>& defects) -> const videoeye::model::VisualDefect& {
+        for (const auto& d : defects) {
+            if (d.type == VisualDefectType::Blur)
+                return d;
+        }
+        return defects.front();
+    };
+    EXPECT_TRUE(blur_of(a.defects()).review_only) << "模糊属启发式判定，默认只能待复核";
+
+    // 标定过阈值之后可以显式确认：此时同一段模糊按原严重度进入扣分。
+    VisualDefectOptions confirmed = opt;
+    confirmed.confirm_heuristic_defects = true;
+    VisualDefectAnalyzer b;
+    b.Reset(confirmed);
+    FeedSequence(b, 4.0, frames);
+    b.Flush(3.0);
+    ASSERT_EQ(CountType(b.defects(), VisualDefectType::Blur), 1);
+    EXPECT_FALSE(blur_of(b.defects()).review_only) << "confirm_heuristic_defects=true 时应按硬判定处理";
+}
+
 TEST(VisualDefectAnalyzer, FlatFrameIsNotReportedAsBlur) {
     // 纯色帧的拉普拉斯方差天然是 0，那是"没细节"不是"糊了"，应该只报过曝
     VisualDefectOptions opt;

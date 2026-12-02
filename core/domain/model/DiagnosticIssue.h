@@ -46,6 +46,15 @@ struct DiagnosticIssue {
     double threshold = 0.0;    // 触发阈值
     int occurrence_count = 1;  // 同类问题合并后的出现次数
 
+    // 不计分（待复核 / 仅供参考的线索）。
+    //
+    // 与 severity 正交：severity 是"问题有多严重"，advisory 是"这个问题能不能
+    // 直接计入结论"。无参考的启发式判定（模糊/曝光/色偏/花屏）在正常素材上误报率
+    // 17%~59%（150 个样本实测），即使标成 Info，每条 1 分也会把 20 段待复核的
+    // 合法素材压到 80 分。所以这类条目落成 advisory：照样列进问题清单与导出，
+    // 但 ComputeQcScore 跳过它，结论不受影响。
+    bool advisory = false;
+
     bool IsGlobal() const {
         return range.IsGlobal();
     }

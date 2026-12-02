@@ -116,6 +116,29 @@ double MinSecondsFor(model::VisualDefectType type, const VisualDefectOptions& o)
     return 0.3;
 }
 
+// 这条缺陷是否只是"待复核"（列出来给人看，但不扣分、不改结论）。
+//
+// 判据来自 2026-12-02 的语料实测（150 个合法样本，见 VisualDefect::review_only 注释）：
+// 无参考的模糊/曝光/色偏/块效应判定在正常素材上误报率 17%~59%，而黑场几乎不误报、
+// 逐像素一致的重复帧也确实是编码缺陷。所以只留这两类当硬判定。
+bool IsReviewOnly(model::VisualDefectType type, double score, const VisualDefectOptions& o) {
+    if (o.confirm_heuristic_defects)
+        return false;
+    switch (type) {
+    case model::VisualDefectType::BlackFrame:
+        // 黑场是最可靠的一类：黑像素占比 + 亮度均值同时到阈值，正常画面不会触发。
+        // 片头片尾的淡入淡出/黑场另算，见 AnalysisResultAssembler::FinalizeVisualQc。
+        return false;
+    case model::VisualDefectType::FreezeFrame:
+        // 只有"逐像素一致"（帧间差异 ≈ 0）才是帧被重复输出；慢动作、静物长镜头、
+        // 片尾定版只是"看不出变化"，实测里这类占了冻结命中的绝大多数
+        // （sample_sef_slow_motion 12.5s / 电影长镜头 6~10s）。
+        return !(score <= 1e-4);
+    default:
+        return true;
+    }
+}
+
 // 缺陷描述（含触发数值，方便事后复核"为什么算缺陷"）
 std::string DescribeDefect(model::VisualDefectType type, double duration, double score, double aux, double threshold) {
     char buf[320];
@@ -1084,6 +1107,7 @@ void VisualDefectAnalyzer::CloseSegmentLocked(model::VisualDefectType type, doub
             const auto merged = SeverityFor(type, total, last.score, options_);
             if (static_cast<int>(merged) > static_cast<int>(last.severity))
                 last.severity = merged;
+            last.review_only = IsReviewOnly(type, last.score, options_);
             last.description = DescribeDefect(type, total, last.score, st.aux, st.threshold);
             return;
         }
@@ -1099,6 +1123,7 @@ void VisualDefectAnalyzer::CloseSegmentLocked(model::VisualDefectType type, doub
     defect.end_frame = end_frame_index;
     defect.score = st.worst;
     defect.threshold = st.threshold;
+    defect.review_only = IsReviewOnly(type, st.worst, options_);
     defect.description = DescribeDefect(type, duration, st.worst, st.aux, st.threshold);
     if (st.has_evidence)
         defect.evidence = st.evidence;

@@ -659,6 +659,21 @@ std::vector<QcRule> DefaultQcRules() {
         "优先修复严重片段：冻结/黑场检查编码器与封装丢帧，花屏回溯解码错误与码率，"
         "曝光/色偏重新调色后再交付。");
 
+    // 无参考的启发式画面异常：列出来给人复核，但不扣分、不改结论。
+    //
+    // 这些判定的阈值目前是常数，没有按编码器/交付链路标定过，在正常素材上的误报率
+    // 高到不能当验收依据（2026-12-02 实测 150 个合法样本：模糊命中 53/90、
+    // 冻结 53/90、色偏 23/90、欠曝 19/90；直接计入总评会让 94% 的合法素材变成
+    // "警告/不通过"）。所以它们单独成一条 Info 级规则，只出现在"待复核"清单里。
+    //
+    // 想让它们进扣分，需要先按自家素材把阈值标定一遍，再打开
+    // VisualDefectOptions::confirm_heuristic_defects。
+    add("visual.review", "画面异常待复核", IssueCategory::Video, IssueSeverity::Info, QcRuleOp::NonZero, 0.0, "段",
+        "画面体检检出模糊/曝光/色偏/花屏/闪烁等启发式异常。这类判定依赖无参考阈值，"
+        "在正常素材上也有较高误报率，需人工抽帧复核后才可计入交付结论，因此不参与评分。",
+        "按时间区间抽帧复核：模糊先排除柔焦、景深与低码率；曝光先排除夜景、暗场与风格化调色；"
+        "色偏先排除创作意图；花屏回溯码率、丢包与解码错误。");
+
     // ---- 色彩与 HDR（core/analysis/quality/ColorHdrAnalyzer.h）----
     add("video.color.hdr_missing_mastering", "PQ 缺少母版显示信息", IssueCategory::ColorHdr, IssueSeverity::Warning,
         QcRuleOp::NonZero, 0.0, "",

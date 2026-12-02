@@ -5,6 +5,7 @@
 #include <cmath>
 #include <numeric>
 #include <string>
+#include <vector>
 
 namespace videoeye {
 namespace qc {
@@ -28,6 +29,22 @@ double StdDevOf(const std::vector<double>& values) {
         acc += d * d;
     }
     return std::sqrt(acc / static_cast<double>(values.size() - 1));
+}
+
+// 缺陷严重度 -> 问题严重度。逐级对应，不允许"统一压成规则模板里的那一档"：
+// Critical 是致命缺陷（文件基本不可用），压成 Error 就再也触发不了"直接不通过"。
+model::IssueSeverity MapDefectSeverity(model::VisualDefectSeverity severity) {
+    switch (severity) {
+    case model::VisualDefectSeverity::Critical:
+        return model::IssueSeverity::Critical;
+    case model::VisualDefectSeverity::Error:
+        return model::IssueSeverity::Error;
+    case model::VisualDefectSeverity::Warning:
+        return model::IssueSeverity::Warning;
+    case model::VisualDefectSeverity::Info:
+        return model::IssueSeverity::Info;
+    }
+    return model::IssueSeverity::Info;
 }
 
 } // namespace
@@ -187,20 +204,64 @@ std::vector<model::DiagnosticIssue> CheckVideoRules(const model::QcRule& rule, c
     // 前提是**维度真的执行过**：画质 QC 默认关闭，没跑时 result.visual_qc 是一份空报告。
     // 那种情况下返回空问题是对的（不能凭空报缺陷），但也不能因此把"没测"读成"没问题"
     // —— 这件事由 dimensions 表里的 executed=false 说明，规则不负责。
+    if (rule.id == "visual.review") {
+        if (!result.DimensionExecuted(model::AnalysisDimension::VisualQuality))
+            return issues;
+        // 只汇总"够得上 Warning 的待复核项"：Info 一级（黑边、短暂模糊）是正常呈现，
+        // 列进待复核只会制造噪音。
+        std::vector<const model::VisualDefect*> review;
+        for (const model::VisualDefect& defect : result.visual_qc.defects) {
+            if (defect.review_only &&
+                static_cast<int>(defect.severity) >= static_cast<int>(model::VisualDefectSeverity::Warning))
+                review.push_back(&defect);
+        }
+        if (review.empty())
+            return issues;
+        constexpr std::size_t kMaxExpanded = 50;
+        const std::size_t count = std::min(review.size(), kMaxExpanded);
+        for (std::size_t i = 0; i < count; ++i) {
+            const model::VisualDefect& defect = *review[i];
+            model::DiagnosticIssue issue =
+                make_issue(1.0,
+                           std::string(model::ToString(defect.type)) + "（待复核）：" +
+                               (defect.description.empty() ? std::string("未提供说明") : defect.description) + "（" +
+                               FormatValue(defect.start_seconds, 2) + "–" + FormatValue(defect.end_seconds, 2) + " s）",
+                           model::TimeRange::Between(defect.start_seconds, defect.end_seconds),
+                           result.primary_video_stream_index, 1);
+            // 不计分：待复核不能靠"每条 1 分"把合法素材压成警告。
+            issue.advisory = true;
+            issues.push_back(std::move(issue));
+        }
+        return issues;
+    }
+
     if (rule.id == "visual.defects" || rule.id == "visual.defects_severe") {
         if (!result.DimensionExecuted(model::AnalysisDimension::VisualQuality))
             return issues;
         const bool severe_only = (rule.id == "visual.defects_severe");
-        // Info 级不算"缺陷规则命中"：letterbox/pillarbox（每部宽银幕影片都有）和
-        // 静音时段的冻结（片尾静帧/停格）都是正常呈现，把它们算进来会让默认模板
-        // 在几乎每个宽银幕文件上凭空报一条 Warning。
-        const model::VisualDefectSeverity min_severity =
-            severe_only ? model::VisualDefectSeverity::Error : model::VisualDefectSeverity::Warning;
+        // 两条规则按严重度**互斥**分段，不是包含关系：
+        //   visual.defects        <- Warning（可见但不影响可用性）
+        //   visual.defects_severe <- Error / Critical（无法通过人工验收）
+        // 以前是 >=Warning / >=Error 的包含关系，同一段缺陷会同时生成 Warning 与
+        // Error 两条问题（一段 Critical 直接扣 5+12=17 分），切段多少直接决定扣分，
+        // 而原始 Critical 还被压成 Error，永远触发不了"致命项直接不通过"。
+        //
+        // Info 一级两条都不收：letterbox/pillarbox（每部宽银幕影片都有）和静音时段
+        // 的冻结（片尾静帧/停格）都是正常呈现，算进来会让默认模板在几乎每个宽银幕
+        // 文件上凭空报一条 Warning。
+        //
+        // review_only 同样不收：那是"待复核"线索（模糊/曝光/色偏/块效应等），
+        // 实测误报率 17%~59%，收进来等于把所有素材都判成有问题；由 visual.review
+        // 单独汇总，扣分与结论只看黑场与逐像素一致的重复帧。
         std::vector<const model::VisualDefect*> matched;
         for (const model::VisualDefect& defect : result.visual_qc.defects) {
-            if (static_cast<int>(defect.severity) < static_cast<int>(min_severity))
+            if (defect.review_only)
                 continue;
-            matched.push_back(&defect);
+            const bool hit =
+                severe_only ? static_cast<int>(defect.severity) >= static_cast<int>(model::VisualDefectSeverity::Error)
+                            : defect.severity == model::VisualDefectSeverity::Warning;
+            if (hit)
+                matched.push_back(&defect);
         }
         if (matched.empty())
             return issues;
@@ -214,7 +275,8 @@ std::vector<model::DiagnosticIssue> CheckVideoRules(const model::QcRule& rule, c
                                  (defect.description.empty() ? std::string("未提供说明") : defect.description) + "（" +
                                  FormatValue(defect.start_seconds, 2) + "–" + FormatValue(defect.end_seconds, 2) +
                                  " s，持续 " + FormatValue(defect.DurationSeconds(), 2) + " s）";
-            issues.push_back(make_issue(1.0, detail,
+            issues.push_back(
+                make_issue.WithSeverity(MapDefectSeverity(defect.severity), 1.0, detail,
                                         model::TimeRange::Between(defect.start_seconds, defect.end_seconds),
                                         result.primary_video_stream_index, 1));
         }

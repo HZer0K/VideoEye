@@ -1133,23 +1133,65 @@ void AnalysisPipeline::FeedAudioFrame(AudioQcTrack& track, AVFrame* frame) {
 }
 
 // 把一个视频包送进视觉 QC 的独立解码器，并把解出的帧全部交给抽帧逻辑。
+//
+// 送包/取帧必须围绕 EAGAIN 成对重试：send 返回 EAGAIN 意味着**输入缓冲满**，
+// 不是"这个包解不了"，正确做法是先把已解出的帧取走、再重送同一个包。以前这里
+// EAGAIN 后直接进入收帧，包就被静默丢掉了 —— 丢掉多少帧在任何统计里都看不见，
+// 覆盖率还会因为分母是"实际解出来的帧数"而照样显示 100%。
 void AnalysisPipeline::PumpVisualPacket(const AVPacket* pkt) {
     VisualFrameProbe& probe = visual_probe_;
-    if (!probe.Ready())
+    if (!probe.Ready() || pkt == nullptr)
         return;
-    const int send_ret = avcodec_send_packet(probe.decoder, pkt);
-    // EAGAIN = 解码器还压着包，不是错误；其余负值才表示这个包解不了。
-    if (send_ret < 0 && send_ret != AVERROR(EAGAIN))
-        return;
+
+    // 本包的时间点：优先用包自带 PTS，缺了就沿用上一个已处理帧的时间（受影响时间段
+    // 只需要"大致落在哪儿"，不必为此再推一套时基换算）。
+    const double packet_ts = (pkt->pts != AV_NOPTS_VALUE && probe.time_base > 0.0)
+                                 ? static_cast<double>(pkt->pts) * probe.time_base
+                                 : probe.last_ts;
+
+    // 返回是否真的取到了帧：EAGAIN 后取不到帧却继续重送就是死循环。
+    auto drain = [&]() {
+        bool received = false;
+        while (true) {
+            const int recv_ret = avcodec_receive_frame(probe.decoder, probe.frame);
+            if (recv_ret == AVERROR(EAGAIN) || recv_ret == AVERROR_EOF)
+                break;
+            if (recv_ret < 0) {
+                // 解码过程中的真实错误（码流损坏等）：这个包解不出来，记失败。
+                ++probe.packets_failed;
+                probe.NoteFailure(packet_ts);
+                break;
+            }
+            received = true;
+            FeedVisualFrame(probe.frame);
+            av_frame_unref(probe.frame);
+        }
+        return received;
+    };
+
+    constexpr int kMaxResend = 4; // 取帧后仍 EAGAIN 的概率极低，兜个上限防止病态码流卡死
+    int resent = 0;
     while (true) {
-        const int recv_ret = avcodec_receive_frame(probe.decoder, probe.frame);
-        if (recv_ret == AVERROR(EAGAIN) || recv_ret == AVERROR_EOF)
+        const int send_ret = avcodec_send_packet(probe.decoder, pkt);
+        if (send_ret == AVERROR(EAGAIN)) {
+            if (resent >= kMaxResend || !drain()) {
+                ++probe.packets_failed;
+                probe.NoteFailure(packet_ts);
+                break;
+            }
+            ++resent;
+            continue;
+        }
+        if (send_ret < 0) {
+            if (send_ret != AVERROR_EOF) {
+                ++probe.packets_failed;
+                probe.NoteFailure(packet_ts);
+            }
             break;
-        if (recv_ret < 0)
-            break;
-        FeedVisualFrame(probe.frame);
-        av_frame_unref(probe.frame);
+        }
+        break;
     }
+    drain();
 }
 
 // 一帧解码后的视频：决定"这一帧该不该采样"，该采就降采样后喂给分析器。
@@ -1192,7 +1234,10 @@ void AnalysisPipeline::FeedVisualFrame(AVFrame* frame) {
     std::string error;
     if (!QualityAnalyzer::BuildSample(frame, probe.gray_width, probe.rgb_width, probe.capture_rgb, sample, error,
                                       probe.build_block_probe)) {
-        // 单帧降采样失败不终止整条维度：探针里记不到样本，维度覆盖率会自然反映出来。
+        // 单帧降采样失败不终止整条维度，但必须记账：这些帧没参与分析，
+        // 覆盖率与"受影响时间段"都要据此降级（否则只有日志里能看到）。
+        ++probe.frames_failed;
+        probe.NoteFailure(ts);
         return;
     }
     sample.frame_index = static_cast<int>(probe.frames_decoded - 1);

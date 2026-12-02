@@ -77,6 +77,13 @@ void AppendMetaHeader(std::ostringstream& body, const QcExportBundle& bundle) {
     MetaRow verdict(body, "结论");
     verdict.Number("评分", Fixed(report.score, 1))
         .Text("结论", report.verdict)
+        // 必检项覆盖与"结论完整"是两个不同的量：前者是"该查的查了没有"，
+        // 后者是"这次扫描本身跑完没有"。快速模板下前者为否、后者仍可为是。
+        .Flag("必检项完整", report.coverage_complete)
+        .Text("覆盖说明", report.coverage_note.empty() ? std::string("必检项全部执行") : report.coverage_note)
+        // 待复核条数单独一列：这些条目在数据表里是 Info 行，与"命中问题"混在一起
+        // 会让人以为已经确认；单独一列才能一眼看出"有 12 段要人看，但没扣分"。
+        .Number("画面待复核", std::to_string(detail::VisualReviewCount(report)))
         .Flag("分析成功", integrity.analysis_ok)         // 打开 + 分析是否正常返回
         .Flag("结论完整", integrity.conclusion_complete) // 是否覆盖完整扫描（取消 / 失败为否）
         .Flag("抽样扫描", integrity.sampled)             // 命中包数上限，只看了部分数据

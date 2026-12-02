@@ -333,6 +333,12 @@ struct VisualFrameProbe {
     // 统计（给维度状态与日志用）
     int64_t frames_decoded = 0;
     int64_t frames_sampled = 0;
+    // 解码/取样失败记账：覆盖率要看"本该解的帧"而不是"实际解出来的帧"，
+    // 失败计数与时间点用来标出受影响的片段（见 model::VisualDecodeStats）。
+    int64_t packets_failed = 0;
+    int64_t frames_failed = 0;
+    double first_failure_ts = -1.0;
+    double last_failure_ts = -1.0;
 
     VisualFrameProbe() = default;
     ~VisualFrameProbe() {
@@ -346,7 +352,9 @@ struct VisualFrameProbe {
           no_pts_stride(other.no_pts_stride), last_ts(other.last_ts), frame_duration(other.frame_duration),
           gray_width(other.gray_width), rgb_width(other.rgb_width), capture_rgb(other.capture_rgb),
           build_block_probe(other.build_block_probe), frames_decoded(other.frames_decoded),
-          frames_sampled(other.frames_sampled) {
+          frames_sampled(other.frames_sampled), packets_failed(other.packets_failed),
+          frames_failed(other.frames_failed), first_failure_ts(other.first_failure_ts),
+          last_failure_ts(other.last_failure_ts) {
         other.decoder = nullptr;
         other.frame = nullptr;
         other.opened = false;
@@ -371,12 +379,27 @@ struct VisualFrameProbe {
             build_block_probe = other.build_block_probe;
             frames_decoded = other.frames_decoded;
             frames_sampled = other.frames_sampled;
+            packets_failed = other.packets_failed;
+            frames_failed = other.frames_failed;
+            first_failure_ts = other.first_failure_ts;
+            last_failure_ts = other.last_failure_ts;
             other.decoder = nullptr;
             other.frame = nullptr;
             other.opened = false;
             other.failed = false;
         }
         return *this;
+    }
+
+    // 记一次失败（包解不开 / 帧降采样失败）的时间点。时间戳未知（<0）时只记计数，
+    // 不拿 -1 冒充一个真实时间点。
+    void NoteFailure(double ts) {
+        if (ts < 0.0)
+            return;
+        if (first_failure_ts < 0.0 || ts < first_failure_ts)
+            first_failure_ts = ts;
+        if (ts > last_failure_ts)
+            last_failure_ts = ts;
     }
 
     bool Ready() const {
@@ -492,6 +515,16 @@ public:
     }
     int64_t visual_frames_sampled() const {
         return visual_probe_.frames_sampled;
+    }
+    // 解码通路的失败记账（包解不开 / 帧取样失败 + 受影响时间段）。
+    // 维度覆盖率用它判断"有没有丢帧"，否则分母退化成"实际解出来的帧数"永远 100%。
+    model::VisualDecodeStats visual_decode_stats() const {
+        model::VisualDecodeStats stats;
+        stats.packets_failed = visual_probe_.packets_failed;
+        stats.frames_failed = visual_probe_.frames_failed;
+        stats.first_failure_seconds = visual_probe_.first_failure_ts;
+        stats.last_failure_seconds = visual_probe_.last_failure_ts;
+        return stats;
     }
     // 主音轨的 QC 分析器。没有音频流时返回一个空分析器（Finish 后 analyzed=false），
     // 这样收尾代码不必到处判空 —— 但调用方仍应先用 audio_stream_index() 判断有没有音轨。

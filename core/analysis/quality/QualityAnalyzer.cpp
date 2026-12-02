@@ -161,6 +161,38 @@ void ApplyNativeLumaRange(SwsContext* sws, const AVFrame* frame, int* effective_
         *effective_src_range = src_range;
 }
 
+// swscale 输出缓冲的尾部余量。
+//
+// 历史坑（项目里踩过两次）：某些宽度/指令集的组合下 sws_scale 会往目标行的尾部
+// 多写一点，窄帧时甚至多写一整行 —— 目标缓冲按 w*h 精确分配时就是堆越界，症状是
+// "偶发段错误"：单跑一个文件还能过，批量跑几千个就随机崩（实测 dothack2.mpg 在
+// 150 个样本的批次里偶发崩塌，单独重跑又过）。
+//
+// 统一在这里留 64 字节余量：调用方拿到的 out 仍然是严格的 w*h，余量只存在于
+// 本文件的暂存缓冲里，不改变任何下游约定。
+constexpr int kSwsTailMargin = 64;
+
+// 按行宽分配的暂存缓冲：留出尾部余量，成功后把有效区域拷给调用方。
+struct PaddedSwsTarget {
+    std::vector<uint8_t> storage;
+    int linesize = 0;
+
+    void Allocate(int width, int height, int bytes_per_pixel) {
+        linesize = width * bytes_per_pixel;
+        const size_t size = static_cast<size_t>(linesize) * static_cast<size_t>(height);
+        storage.assign(size + kSwsTailMargin, 0);
+    }
+
+    uint8_t* data() {
+        return storage.data();
+    }
+
+    void Commit(int width, int height, std::vector<uint8_t>& out) const {
+        const size_t size = static_cast<size_t>(width) * static_cast<size_t>(height);
+        out.assign(storage.begin(), storage.begin() + static_cast<ptrdiff_t>(size));
+    }
+};
+
 } // namespace
 
 bool QualityAnalyzer::BuildSample(const AVFrame* frame, int gray_width, int rgb_width, bool capture_rgb,
@@ -248,8 +280,10 @@ bool QualityAnalyzer::ScaleToGray(const AVFrame* frame, int width, int height, s
     ApplyNativeLumaRange(sws, frame, &src_range);
     if (limited_range)
         *limited_range = (src_range == 0);
-    uint8_t* dst_data[4] = {out.data(), nullptr, nullptr, nullptr};
-    const int dst_linesize[4] = {width, 0, 0, 0};
+    PaddedSwsTarget target;
+    target.Allocate(width, height, 1);
+    uint8_t* dst_data[4] = {target.data(), nullptr, nullptr, nullptr};
+    const int dst_linesize[4] = {target.linesize, 0, 0, 0};
     const int ret = sws_scale(sws, frame->data, frame->linesize, 0, frame->height, dst_data, dst_linesize);
     sws_freeContext(sws);
     if (ret < 0) {
@@ -257,6 +291,7 @@ bool QualityAnalyzer::ScaleToGray(const AVFrame* frame, int width, int height, s
         out.clear();
         return false;
     }
+    target.Commit(width, height, out);
     return true;
 }
 
@@ -323,8 +358,16 @@ bool QualityAnalyzer::BuildBlockProbe(const AVFrame* frame, model::FrameSample& 
                               static_cast<ptrdiff_t>(x0 >> shift_w) * step;
             src_linesize[plane] = frame->linesize[plane];
         }
+        // 调色板格式（pal8 等）的调色板放在 data[1]，它不是分量平面：上面的循环按
+        // comp[c].plane 找分量，永远找不到它，于是 sws 拿到的 src[1] 是空指针。
+        // 不补这一句时，pal8 源只要走到块效应探针（有裁剪）就崩 —— FATE 的
+        // chronomaster-dfa 样本（pal8 320x200）可以稳定复现。整帧路径
+        // （ScaleToGray）把 frame->data 原样传进去，所以只有裁剪路径踩到。
+        if ((desc->flags & AV_PIX_FMT_FLAG_PAL) != 0)
+            src_data[1] = frame->data[1];
 
-        std::vector<uint8_t> gray(static_cast<size_t>(crop_w) * crop_h);
+        PaddedSwsTarget target;
+        target.Allocate(crop_w, crop_h, 1);
         SwsContext* sws = sws_getContext(crop_w, crop_h, src_fmt, crop_w, crop_h, AV_PIX_FMT_GRAY8, SWS_POINT, nullptr,
                                          nullptr, nullptr);
         if (!sws) {
@@ -332,8 +375,8 @@ bool QualityAnalyzer::BuildBlockProbe(const AVFrame* frame, model::FrameSample& 
             continue;
         }
         ApplyNativeLumaRange(sws, frame);
-        uint8_t* dst_data[4] = {gray.data(), nullptr, nullptr, nullptr};
-        const int dst_linesize[4] = {crop_w, 0, 0, 0};
+        uint8_t* dst_data[4] = {target.data(), nullptr, nullptr, nullptr};
+        const int dst_linesize[4] = {target.linesize, 0, 0, 0};
         const int ret = sws_scale(sws, src_data, src_linesize, 0, crop_h, dst_data, dst_linesize);
         sws_freeContext(sws);
         if (ret < 0) {
@@ -345,7 +388,7 @@ bool QualityAnalyzer::BuildBlockProbe(const AVFrame* frame, model::FrameSample& 
         region.y = y0;
         region.width = crop_w;
         region.height = crop_h;
-        region.gray = std::move(gray);
+        target.Commit(crop_w, crop_h, region.gray);
         out.block_probes.push_back(std::move(region));
     }
     if (out.block_probes.empty()) {
@@ -474,8 +517,10 @@ bool QualityAnalyzer::ScaleToRgb24(const AVFrame* frame, int width, int height, 
         out.clear();
         return false;
     }
-    uint8_t* dst_data[4] = {out.data(), nullptr, nullptr, nullptr};
-    const int dst_linesize[4] = {width * 3, 0, 0, 0};
+    PaddedSwsTarget target;
+    target.Allocate(width, height, 3);
+    uint8_t* dst_data[4] = {target.data(), nullptr, nullptr, nullptr};
+    const int dst_linesize[4] = {target.linesize, 0, 0, 0};
     const int ret = sws_scale(sws, frame->data, frame->linesize, 0, frame->height, dst_data, dst_linesize);
     sws_freeContext(sws);
     if (ret < 0) {
@@ -483,6 +528,7 @@ bool QualityAnalyzer::ScaleToRgb24(const AVFrame* frame, int width, int height, 
         out.clear();
         return false;
     }
+    target.Commit(width * 3, height, out);
     return true;
 }
 

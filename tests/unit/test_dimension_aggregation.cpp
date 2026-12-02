@@ -36,6 +36,7 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <functional>
 #include <set>
 #include <string>
@@ -519,6 +520,13 @@ videoeye::model::FrameSample StaticSample(double ts) {
     return sample;
 }
 
+// 指定灰度值的整帧样本。0 = 全黑（片头黑场/淡入），其它值用来造"有内容的画面"。
+videoeye::model::FrameSample SolidSample(double ts, uint8_t value) {
+    videoeye::model::FrameSample sample = StaticSample(ts);
+    std::fill(sample.gray.begin(), sample.gray.end(), value);
+    return sample;
+}
+
 // 喂三帧完全相同的画面：冻结段从第 2 帧（1.2s）起算，Flush 到 2.4s，
 // 时长 1.2s > 冻结阈值 1.0s，产出且只产出一条冻结。
 void FeedFreeze(videoeye::VisualDefectAnalyzer& analyzer) {
@@ -572,6 +580,236 @@ TEST(DimensionAggregation, FreezeStaysFaultWhenPrimaryAudioIsNotSilent) {
     const videoeye::model::VisualDefect& defect = result.visual_qc.defects.front();
     EXPECT_EQ(defect.type, videoeye::model::VisualDefectType::FreezeFrame);
     EXPECT_GE(static_cast<int>(defect.severity), static_cast<int>(videoeye::model::VisualDefectSeverity::Warning));
+}
+
+// 片中的冻结配合同步静音，恰恰是「音画同时中断」最典型的样子（编码器/封装把这段
+// 一起丢了）。以前只要静音覆盖 90% 就一律降成 Info，真实故障被洗成提示；现在只有
+// 片头/片尾窗口内的静音冻结才按停格降级，片中保留原判并写明原因。
+TEST(DimensionAggregation, FreezeWithSilentAudioInMiddleKeepsSeverity) {
+    AnalysisOptions options;
+    options.analyze_visual_qc = true;
+    AnalysisResult result;
+    result.duration_seconds = 60.0;
+    result.audio_qc.analyzed = true;
+    result.audio_qc.has_audio = true;
+    videoeye::model::AudioSilenceRange silence;
+    silence.start_seconds = 30.0;
+    silence.end_seconds = 34.0;
+    silence.duration_seconds = 4.0;
+    result.audio_qc.silence_ranges.push_back(silence);
+
+    videoeye::VisualDefectAnalyzer analyzer;
+    analyzer.Reset(videoeye::model::VisualDefectOptions{});
+    analyzer.Feed(StaticSample(30.0));
+    analyzer.Feed(StaticSample(31.2));
+    analyzer.Feed(StaticSample(32.4));
+    analyzer.Flush(32.4);
+
+    AnalysisResultAssembler assembler(result, options);
+    assembler.FinalizeVisualQc(analyzer, 0, 85);
+
+    ASSERT_EQ(result.visual_qc.defects.size(), 1u);
+    const videoeye::model::VisualDefect& defect = result.visual_qc.defects.front();
+    EXPECT_EQ(defect.type, videoeye::model::VisualDefectType::FreezeFrame);
+    EXPECT_GE(static_cast<int>(defect.severity), static_cast<int>(videoeye::model::VisualDefectSeverity::Warning))
+        << "片中音画同时中断不能被静音洗成提示";
+    EXPECT_NE(defect.description.find("音画同时中断"), std::string::npos) << "保留原判时必须写明为什么不再按停格处理";
+}
+
+// 覆盖率分母必须是「实测时长 × 帧率」推出的应解帧数。
+// 用"实际解码帧数"当分母时，丢了 20% 的帧照样能算成 100% 覆盖。
+TEST(DimensionAggregation, VisualQualityCoverageUsesExpectedFrameCount) {
+    AnalysisOptions options;
+    options.analyze_visual_qc = true;
+
+    const AnalysisResult result = Finalize(options, [](AnalysisResult& r) {
+        StreamDigest video;
+        video.index = 0;
+        video.media_type = 0;
+        video.avg_fps = 25.0;
+        r.streams.push_back(video);
+        r.primary_video_stream_index = 0;
+        r.duration_seconds = 100.0; // 应解 2500 帧
+        r.visual_qc.analyzed = true;
+        r.visual_qc.analyzed_frames = 2000;
+        r.visual_qc.total_frames = 2000;
+    });
+
+    const DimensionStatus status = StatusOrEmpty(result, AnalysisDimension::VisualQuality);
+    EXPECT_EQ(status.units_total, 2500) << "分母被解码帧数（2000）顶替了，丢帧就看不出来";
+    EXPECT_NEAR(status.coverage_ratio, 0.8, 1e-9);
+    EXPECT_EQ(status.capability, AnalysisCapability::Partial);
+    EXPECT_FALSE(status.conclusive) << "只看了 80% 的画面，结论不能当通过用";
+}
+
+// 应解帧数的时长必须取视频流自己的：容器时长是最长轨的长度，视频 60s + 音频 62s
+// 的文件用 62s 乘帧率会把分母算大 3%，逐帧看完的正常文件也会被判成"覆盖 96.8%"。
+TEST(DimensionAggregation, VisualQualityPrefersVideoStreamDuration) {
+    AnalysisOptions options;
+    options.analyze_visual_qc = true;
+
+    const AnalysisResult result = Finalize(options, [](AnalysisResult& r) {
+        StreamDigest video;
+        video.index = 0;
+        video.media_type = 0;
+        video.avg_fps = 25.0;
+        video.duration_seconds = 60.0; // 视频轨 60s
+        r.streams.push_back(video);
+        r.primary_video_stream_index = 0;
+        r.duration_seconds = 62.0; // 容器总时长（音频多 2s）
+        r.visual_qc.analyzed = true;
+        r.visual_qc.analyzed_frames = 1500;
+        r.visual_qc.total_frames = 1500;
+    });
+
+    const DimensionStatus status = StatusOrEmpty(result, AnalysisDimension::VisualQuality);
+    EXPECT_EQ(status.units_total, 1500) << "拿容器总时长当分母会把正常文件判成覆盖不全";
+    EXPECT_DOUBLE_EQ(status.coverage_ratio, 1.0);
+    EXPECT_EQ(status.capability, AnalysisCapability::Supported);
+}
+
+// 覆盖率分母是估算值（时长 × 标称帧率），1% 以内的缺口属于估算误差，不能因此
+// 把结论降成"覆盖不全"。实测 150 个合法样本里有 6 个落在 96.6%~98.7%，全部
+// 零解码失败 —— 那是容器时长比视频轨长（音轨尾部），不是"有帧没看过"。
+TEST(DimensionAggregation, SmallFrameDeficitIsEstimationNoise) {
+    AnalysisOptions options;
+    options.analyze_visual_qc = true;
+
+    const AnalysisResult result = Finalize(options, [](AnalysisResult& r) {
+        StreamDigest video;
+        video.index = 0;
+        video.media_type = 0;
+        video.avg_fps = 25.0;
+        r.streams.push_back(video);
+        r.primary_video_stream_index = 0;
+        r.duration_seconds = 100.0; // 应解 2500 帧，实际解出 2450（97.9%）
+        r.visual_qc.analyzed = true;
+        r.visual_qc.analyzed_frames = 2450;
+        r.visual_qc.total_frames = 2450;
+    });
+
+    const DimensionStatus status = StatusOrEmpty(result, AnalysisDimension::VisualQuality);
+    EXPECT_EQ(status.units_total, 2500);
+    EXPECT_NEAR(status.coverage_ratio, 0.98, 1e-9) << "覆盖率本身如实给出";
+    EXPECT_EQ(status.capability, AnalysisCapability::Supported)
+        << "2% 的缺口是帧率/时长取整误差，不是丢帧证据；据此降级会把正常文件判成覆盖不全";
+    EXPECT_EQ(status.failures, 0);
+}
+
+// 缺口大到估算误差解释不了（>10%）且没有任何解码失败时，必须降级并写明原因：
+// 这种缺口要么是解码器静默丢帧，要么是流本身不完整，无论哪种都不能当"看完了"。
+TEST(DimensionAggregation, LargeFrameDeficitWithoutFailureReasonIsReported) {
+    AnalysisOptions options;
+    options.analyze_visual_qc = true;
+
+    const AnalysisResult result = Finalize(options, [](AnalysisResult& r) {
+        StreamDigest video;
+        video.index = 0;
+        video.media_type = 0;
+        video.avg_fps = 25.0;
+        r.streams.push_back(video);
+        r.primary_video_stream_index = 0;
+        r.duration_seconds = 100.0; // 应解 2500 帧，实际 2100（84%）
+        r.visual_qc.analyzed = true;
+        r.visual_qc.analyzed_frames = 2100;
+        r.visual_qc.total_frames = 2100;
+    });
+
+    const DimensionStatus status = StatusOrEmpty(result, AnalysisDimension::VisualQuality);
+    EXPECT_EQ(status.capability, AnalysisCapability::Partial);
+    EXPECT_NE(status.failure_reason.find("缺口原因未知"), std::string::npos);
+    EXPECT_FALSE(status.conclusive);
+}
+
+// 片头/片尾的黑场是正常起幅（淡入、纯黑台标、定版），不是缺陷。
+// 实测：dvd.mpeg 开头 11.92s 全黑、logos1p.fmv 2.6s 纯黑台标 —— 按"片中丢内容"
+// 扣分会让每部带黑场起幅的影片都多一条严重问题。
+TEST(DimensionAggregation, BlackFrameAtHeadIsNormalPresentation) {
+    AnalysisOptions options;
+    options.analyze_visual_qc = true;
+    AnalysisResult result;
+    result.duration_seconds = 10.0;
+
+    videoeye::VisualDefectAnalyzer analyzer;
+    analyzer.Reset(videoeye::model::VisualDefectOptions{});
+    // 片头 2s 全黑，之后是变化的正常画面（变灰度值，避免顺带产出一条冻结）
+    for (int i = 0; i <= 4; ++i)
+        analyzer.Feed(SolidSample(0.5 * i, 0));
+    for (int i = 5; i <= 20; ++i)
+        analyzer.Feed(SolidSample(0.5 * i, static_cast<uint8_t>(60 + (i % 2) * 60)));
+    analyzer.Flush(10.0);
+
+    AnalysisResultAssembler assembler(result, options);
+    assembler.FinalizeVisualQc(analyzer, 0, 21);
+
+    int black = 0;
+    for (const auto& defect : result.visual_qc.defects) {
+        if (defect.type != videoeye::model::VisualDefectType::BlackFrame)
+            continue;
+        ++black;
+        EXPECT_EQ(defect.severity, videoeye::model::VisualDefectSeverity::Info) << "片头黑场是正常起幅，降为提示即可";
+        EXPECT_NE(defect.description.find("片头/片尾"), std::string::npos) << "要写明为什么不算缺陷";
+    }
+    EXPECT_EQ(black, 1);
+}
+
+// 片中的黑场必须保持原判：那是真的丢了一段内容（或整段黑屏输出）。
+TEST(DimensionAggregation, MidProgramBlackFrameStaysDefect) {
+    AnalysisOptions options;
+    options.analyze_visual_qc = true;
+    AnalysisResult result;
+    result.duration_seconds = 10.0;
+
+    videoeye::VisualDefectAnalyzer analyzer;
+    analyzer.Reset(videoeye::model::VisualDefectOptions{});
+    for (int i = 0; i <= 7; ++i)
+        analyzer.Feed(SolidSample(0.5 * i, static_cast<uint8_t>(60 + (i % 2) * 60)));
+    for (int i = 8; i <= 12; ++i) // 4.0~6.0s 全黑
+        analyzer.Feed(SolidSample(0.5 * i, 0));
+    for (int i = 13; i <= 20; ++i)
+        analyzer.Feed(SolidSample(0.5 * i, static_cast<uint8_t>(60 + (i % 2) * 60)));
+    analyzer.Flush(10.0);
+
+    AnalysisResultAssembler assembler(result, options);
+    assembler.FinalizeVisualQc(analyzer, 0, 21);
+
+    int black = 0;
+    for (const auto& defect : result.visual_qc.defects) {
+        if (defect.type != videoeye::model::VisualDefectType::BlackFrame)
+            continue;
+        ++black;
+        EXPECT_GE(static_cast<int>(defect.severity), static_cast<int>(videoeye::model::VisualDefectSeverity::Warning))
+            << "片中黑场是真实缺陷，不能被片头片尾窗口洗白";
+    }
+    EXPECT_EQ(black, 1);
+}
+
+TEST(DimensionAggregation, VisualQualityDecodeFailuresBlockFullCoverage) {
+    AnalysisOptions options;
+    options.analyze_visual_qc = true;
+
+    const AnalysisResult result = Finalize(options, [](AnalysisResult& r) {
+        StreamDigest video;
+        video.index = 0;
+        video.media_type = 0;
+        video.avg_fps = 25.0;
+        r.streams.push_back(video);
+        r.primary_video_stream_index = 0;
+        r.duration_seconds = 100.0;
+        r.visual_qc.analyzed = true;
+        r.visual_qc.analyzed_frames = 2500;
+        r.visual_qc.total_frames = 2500;
+        r.visual_qc.decode.packets_failed = 3;
+        r.visual_qc.decode.first_failure_seconds = 12.0;
+        r.visual_qc.decode.last_failure_seconds = 40.5;
+    });
+
+    const DimensionStatus status = StatusOrEmpty(result, AnalysisDimension::VisualQuality);
+    EXPECT_EQ(status.capability, AnalysisCapability::Partial) << "有包没解出来，覆盖率看着是满的也不能判支持";
+    EXPECT_EQ(status.failures, 3);
+    EXPECT_NE(status.failure_reason.find("解码失败"), std::string::npos);
+    EXPECT_NE(status.failure_reason.find("12.00 s"), std::string::npos) << "要标出受影响片段从哪儿开始";
+    EXPECT_FALSE(status.conclusive);
 }
 
 // 画质维度必须把"扫完了、检出严重缺陷"当成**扫描成功**的结论，而不是扫描失败。

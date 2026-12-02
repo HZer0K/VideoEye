@@ -3,12 +3,111 @@
 #include <algorithm>
 #include <string>
 #include <utility>
+#include <vector>
 
 #include "core/qc/QcRuleDefaults.h"
 #include "core/qc/QcRuleEngineInternal.h"
 
 namespace videoeye {
 namespace qc {
+namespace {
+
+using model::AnalysisCapability;
+using model::AnalysisDimension;
+using model::DimensionStatus;
+using model::QcCoverageItem;
+using model::QcCoverageState;
+
+const DimensionStatus* FindDimension(const std::vector<DimensionStatus>& dimensions, AnalysisDimension target) {
+    for (const DimensionStatus& status : dimensions) {
+        if (status.dimension == target)
+            return &status;
+    }
+    return nullptr;
+}
+
+// 必检维度由"文件里实际有什么"决定：没有音频流的文件，音频 QC 没执行是
+// 「不适用」而不是漏检 —— 把它算成覆盖不全，等于给每个纯视频文件扣一顶帽子。
+// 反过来，有音频流却没执行（选项关闭 / 解码失败）才是必须写进总评的事实。
+std::vector<AnalysisDimension> RequiredDimensions(const model::AnalysisResult& result) {
+    std::vector<AnalysisDimension> required;
+    if (result.VideoStreamCount() > 0)
+        required.push_back(AnalysisDimension::VisualQuality);
+    if (result.AudioStreamCount() > 0)
+        required.push_back(AnalysisDimension::AudioQc);
+    return required;
+}
+
+std::string CoveragePercentText(const DimensionStatus& status) {
+    if (!status.has_coverage || status.units_total <= 0)
+        return "覆盖未知";
+    const int percent = static_cast<int>(status.coverage_ratio * 100.0 + 0.5);
+    return "覆盖 " + std::to_string(percent) + "%";
+}
+
+std::string ReasonOr(const DimensionStatus& status, const std::string& fallback) {
+    return status.failure_reason.empty() ? fallback : status.failure_reason;
+}
+
+// 把必检维度的实际执行情况落进报告。
+//
+// 维度表为空（旧结果 / 单测手工构造的 AnalysisResult）时不做判定：没有证据就说
+// "覆盖不全"同样是编造事实。真实管线一定会填这张表（FinalizeDimensionStatus）。
+void FillCoverage(model::QcReport& report, const model::AnalysisResult& result) {
+    if (result.dimensions.empty())
+        return;
+    const std::vector<AnalysisDimension> required = RequiredDimensions(result);
+    if (required.empty())
+        return;
+
+    std::string note;
+    for (const AnalysisDimension dimension : required) {
+        QcCoverageItem item;
+        item.dimension = dimension;
+        const DimensionStatus* status = FindDimension(result.dimensions, dimension);
+        if (status == nullptr) {
+            item.state = QcCoverageState::Untested;
+            item.reason = "本次分析没有记录该维度的执行情况";
+        } else {
+            item.coverage_ratio = status->has_coverage ? status->coverage_ratio : -1.0;
+            if (!status->executed) {
+                item.state = QcCoverageState::Untested;
+                item.reason = ReasonOr(*status, "未执行");
+            } else if (status->capability == AnalysisCapability::Failed) {
+                item.state = QcCoverageState::Failed;
+                item.reason = ReasonOr(*status, "执行失败");
+            } else if (status->capability == AnalysisCapability::Partial ||
+                       (status->has_coverage && status->coverage_ratio < 0.90)) {
+                // 主判据是维度自己给的 capability：覆盖率的**分母**多数是估算值
+                // （帧数 = 时长 × 标称帧率、轨道数、包数），差额在一成以内属于
+                // 估算误差，不能据此把结论降成"覆盖不全"——实测 150 个合法样本里
+                // 有 6 个只是因为容器时长比视频轨长就落在 96%~99%。
+                // 低于 0.90 才兜底（防止某些维度只填了覆盖率、没填 capability）。
+                item.state = QcCoverageState::Partial;
+                item.reason = ReasonOr(*status, CoveragePercentText(*status));
+            } else {
+                item.state = QcCoverageState::Pass;
+            }
+        }
+        if (item.state != QcCoverageState::Pass) {
+            if (!note.empty())
+                note += "；";
+            note += model::DimensionName(dimension);
+            note += " ";
+            note += model::ToString(item.state);
+            if (!item.reason.empty()) {
+                note += "：";
+                note += item.reason;
+            }
+        }
+        report.coverage.push_back(std::move(item));
+    }
+
+    report.coverage_complete = !report.HasCoverageGap();
+    report.coverage_note = report.coverage_complete ? std::string() : ("必检项 " + note);
+}
+
+} // namespace
 
 QcRuleEngine::QcRuleEngine() : rules_(DefaultQcRules()) {
 }
@@ -64,6 +163,7 @@ model::QcReport QcRuleEngine::Evaluate(const model::AnalysisResult& result) cons
     // 结论与严重度脱钩（形同虚设）。这里把严重度也带进去再判。
     report.verdict = model::ComputeQcVerdict(report.score, report.CountBySeverity(model::IssueSeverity::Critical) > 0,
                                              report.CountBySeverity(model::IssueSeverity::Error) > 0);
+
     // 维度层面的失败/部分完成必须反映到总结论：规则没命中不等于"完整通过"。
     //
     // 只降级 executed && Failed/Partial 的维度。executed && Unavailable 是"选项开着、
@@ -80,6 +180,19 @@ model::QcReport QcRuleEngine::Evaluate(const model::AnalysisResult& result) cons
             report.verdict = "警告";
         }
     }
+
+    // 必检项有没有真的查过，必须进总评。
+    //
+    // 上面的循环只看"执行过的维度"，而快速模板是把音频 QC / 画质 QC 直接**关掉**：
+    // 维度根本没执行，规则随之静默跳过，扫描完成后照样显示 100/100（通过）。
+    // 那份分数不能拿去验收，所以覆盖不全时把结论从"通过"改成"初筛通过·覆盖不全"，
+    // 并把未测/部分覆盖的维度与原因落到 report.coverage / coverage_note，由导出
+    // 与 UI 明确展示。不直接判"不通过"：这次确实没检出问题，只是查得不够。
+    FillCoverage(report, result);
+    if (!report.coverage_complete && report.verdict == "通过") {
+        report.verdict = "初筛通过·覆盖不全";
+    }
+
     if (report.partial) {
         // 抽样扫描（命中 max_packets 上限）不完整，禁止给出"通过"结论：仅供参考
         report.verdict = "抽样完成·仅供参考";

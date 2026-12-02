@@ -335,9 +335,14 @@ void VisualDefectPage::UpdateSummary() {
     }
 
     int warning_or_above = 0;
+    int review_only = 0;
     for (const auto& d : records_) {
         if (d.severity != model::VisualDefectSeverity::Info)
             ++warning_or_above;
+        // 待复核单独计数：这类判定在正常素材上误报率高（见 VisualDefect::review_only），
+        // 和"已确认缺陷"混在同一个数字里会让人误判素材质量。
+        if (d.review_only)
+            ++review_only;
     }
 
     QString area_text = tr("未检出");
@@ -377,10 +382,11 @@ void VisualDefectPage::UpdateSummary() {
     }
 
     summary_label_->setText(
-        tr("已分析 %1 帧，缺陷 %2 条（其中警告及以上 %3 条）；有效画面区域: %4%5%6%7")
+        tr("已分析 %1 帧，缺陷 %2 条（其中警告及以上 %3 条，待复核 %4 条）；有效画面区域: %5%6%7%8")
             .arg(analyzed_frames_)
             .arg(records_.size())
             .arg(warning_or_above)
+            .arg(review_only)
             .arg(area_text)
             .arg(dropped_frames_ > 0 ? tr("；播放压力大，已丢弃 %1 个分析帧").arg(dropped_frames_) : QString())
             .arg(vmaf_note)
@@ -424,7 +430,12 @@ void VisualDefectPage::RebuildTable() {
     auto fill_row = [this](TableBatch& b, int r) {
         const auto& d = records_[static_cast<size_t>(r)];
         b.SetText(r, 0, QString::fromUtf8(model::ToString(d.type)));
-        b.SetText(r, 1, QString::fromUtf8(model::ToString(d.severity)));
+        // 待复核的判定不改严重度（阈值没标定过，降成 Info 会丢信息），只在展示上
+        // 明确标出来 —— 否则用户会把"模糊 3 段"当成已确认缺陷去追编码器。
+        QString severity = QString::fromUtf8(model::ToString(d.severity));
+        if (d.review_only)
+            severity += tr("·待复核");
+        b.SetText(r, 1, severity);
         b.SetText(r, 2, QString::number(d.start_seconds, 'f', 2));
         b.SetText(r, 3, QString::number(d.end_seconds, 'f', 2));
         b.SetText(r, 4, QString::number(d.DurationSeconds(), 'f', 2));
@@ -530,11 +541,11 @@ void VisualDefectPage::OnExportCsv() {
     ExportCsvStream(
         this, tr("导出画面质量缺陷 CSV"), QStringLiteral("visual_defects.csv"),
         [this](QTextStream& stream) {
-            stream << "序号,类型,类型代码,严重度,开始(秒),结束(秒),时长(秒),触发值,阈值,说明\n";
+            stream << "序号,类型,类型代码,严重度,待复核,开始(秒),结束(秒),时长(秒),触发值,阈值,说明\n";
             for (const auto& d : records_) {
                 stream << d.id << "," << QString::fromUtf8(model::ToString(d.type)) << ","
                        << QString::fromUtf8(model::DefectTypeCode(d.type)) << ","
-                       << QString::fromUtf8(model::ToString(d.severity)) << ","
+                       << QString::fromUtf8(model::ToString(d.severity)) << "," << (d.review_only ? 1 : 0) << ","
                        << QString::number(d.start_seconds, 'f', 3) << "," << QString::number(d.end_seconds, 'f', 3)
                        << "," << QString::number(d.DurationSeconds(), 'f', 3) << "," << QString::number(d.score, 'f', 6)
                        << "," << QString::number(d.threshold, 'f', 6) << "," << QString::fromUtf8(d.description.c_str())

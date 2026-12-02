@@ -4,11 +4,14 @@
 // 立这条门的原因：`visual.defects` 一开始是 NonZero（任何缺陷都命中），而
 // `Letterbox` / `Pillarbox` 的严重度是 Info、静音时段的冻结也会降级为 Info。
 // 结果就是每部宽银幕影片都会凭空多一条 Warning，而且与非缺陷的
-// "没有黑边" 无法区分。这里钉住三件事：
+// "没有黑边" 无法区分。这里钉住五件事：
 //   1) Info 级缺陷不参与任何 visual.* 规则；
-//   2) Warning 级只命中 `visual.defects`，不命中 `visual.defects_severe`；
-//   3) Error 级两条规则都命中；
-//   4) 维度没执行（默认关闭）时，即使结果里残留缺陷也不得凭空报。
+//   2) 两条规则按严重度互斥：Warning 只命中 `visual.defects`，
+//      Error/Critical 只命中 `visual.defects_severe`（同一段只扣一次分）；
+//   3) 问题的严重度保留缺陷原始级别，Critical 必须是 Critical（否则结论
+//      永远进不了"不通过"）；
+//   4) 维度没执行（默认关闭）时，即使结果里残留缺陷也不得凭空报；
+//   5) 一段 Critical 冻结的总扣分是 30 分，不是 17 分。
 // ============================================================================
 
 #include <string>
@@ -84,6 +87,43 @@ bool HasIssue(const model::QcReport& report, const std::string& rule_id, model::
 
 } // namespace
 
+// 待复核（review_only）的启发式缺陷只进「画面待复核」清单，不扣分、不改结论。
+//
+// 立这条门的依据是语料实测：150 个合法样本里模糊命中 53/90、色偏 23/90、欠曝 19/90，
+// 结论分布 7 通过 / 71 警告 / 70 不通过 —— 把这类判定算进评分，等于把所有素材
+// 都判成有问题。这里钉住：不扣分、不改结论、Info 级不进清单。
+TEST(VisualQcRules, ReviewOnlyDefectsAreListedButNotScored) {
+    model::AnalysisResult result = MakeResult(true);
+    auto blur = MakeDefect(model::VisualDefectType::Blur, model::VisualDefectSeverity::Warning, 3.0, 9.0);
+    blur.review_only = true;
+    result.visual_qc.defects.push_back(blur);
+    auto cast = MakeDefect(model::VisualDefectType::ColorCast, model::VisualDefectSeverity::Error, 12.0, 15.0);
+    cast.review_only = true;
+    result.visual_qc.defects.push_back(cast);
+    // Info 一级（黑边这类正常呈现）即使标了待复核也不该进清单，否则每部宽银幕影片
+    // 都会多一条"待复核"。
+    auto letterbox = MakeDefect(model::VisualDefectType::Letterbox, model::VisualDefectSeverity::Info, 0.0, 60.0);
+    letterbox.review_only = true;
+    result.visual_qc.defects.push_back(letterbox);
+
+    const model::QcReport baseline = qc::QcRuleEngine().Evaluate(MakeResult(true));
+    const model::QcReport report = qc::QcRuleEngine().Evaluate(result);
+
+    EXPECT_FALSE(HasIssue(report, "visual.defects"));
+    EXPECT_FALSE(HasIssue(report, "visual.defects_severe"));
+    model::DiagnosticIssue review;
+    ASSERT_TRUE(HasIssue(report, "visual.review", &review));
+    EXPECT_EQ(review.severity, model::IssueSeverity::Info) << "待复核只能是提示，不能升级成警告去扣分";
+    int review_issues = 0;
+    for (const auto& issue : report.issues) {
+        if (issue.rule_id == "visual.review")
+            ++review_issues;
+    }
+    EXPECT_EQ(review_issues, 2) << "只有 Warning 及以上的待复核项才展开，Info 黑边不算";
+    EXPECT_DOUBLE_EQ(report.score, baseline.score) << "待复核不参与扣分";
+    EXPECT_EQ(report.verdict, baseline.verdict) << "待复核不能改变结论";
+}
+
 // 宽银幕影片必然带上下黑边（Info），不能因此命中"存在画面缺陷"。
 TEST(VisualQcRules, InfoOnlyDefectsDoNotTriggerAnyRule) {
     model::AnalysisResult result = MakeResult(true);
@@ -115,14 +155,45 @@ TEST(VisualQcRules, WarningDefectTriggersOnlyTheNormalRule) {
     EXPECT_FALSE(HasIssue(report, "visual.defects_severe"));
 }
 
-TEST(VisualQcRules, SevereDefectTriggersBothRules) {
+TEST(VisualQcRules, SevereDefectTriggersOnlyTheSevereRule) {
     model::AnalysisResult result = MakeResult(true);
     result.visual_qc.defects.push_back(
         MakeDefect(model::VisualDefectType::FreezeFrame, model::VisualDefectSeverity::Error, 30.0, 35.0));
 
+    // 基线用同一份结果（没有缺陷）算：其它规则命中多少与本条无关，
+    // 要钉的是"这一段缺陷到底扣了几分"。
+    const model::QcReport baseline = qc::QcRuleEngine().Evaluate(MakeResult(true));
     const model::QcReport report = qc::QcRuleEngine().Evaluate(result);
-    EXPECT_TRUE(HasIssue(report, "visual.defects"));
-    EXPECT_TRUE(HasIssue(report, "visual.defects_severe"));
+
+    EXPECT_FALSE(HasIssue(report, "visual.defects")) << "Error 缺陷只该由 severe 规则承担，否则同一段会被扣两次分";
+    ASSERT_TRUE(HasIssue(report, "visual.defects_severe"));
+    int visual_issues = 0;
+    for (const auto& issue : report.issues) {
+        if (issue.rule_id.rfind("visual.", 0) == 0)
+            ++visual_issues;
+    }
+    EXPECT_EQ(visual_issues, 1) << "一段缺陷只能展开成一条问题";
+    // 一段 Error 冻结 = 12 分，不是 17 分（Warning -5 + Error -12）
+    EXPECT_DOUBLE_EQ(report.score, baseline.score - 12.0);
+}
+
+// Critical 必须原样映射成 Critical：只有这一级能让结论直接"不通过"。
+// 以前两条规则把 Critical 压成 Error/Error，致命缺陷最多扣 17 分，结论仍是"警告"。
+TEST(VisualQcRules, CriticalDefectKeepsCriticalSeverityAndFailsTheFile) {
+    model::AnalysisResult result = MakeResult(true);
+    result.visual_qc.defects.push_back(
+        MakeDefect(model::VisualDefectType::Blockiness, model::VisualDefectSeverity::Critical, 40.0, 55.0));
+
+    const model::QcReport report = qc::QcRuleEngine().Evaluate(result);
+    const double baseline_score = qc::QcRuleEngine().Evaluate(MakeResult(true)).score;
+
+    model::DiagnosticIssue issue;
+    ASSERT_TRUE(HasIssue(report, "visual.defects_severe", &issue));
+    EXPECT_EQ(issue.severity, model::IssueSeverity::Critical);
+    EXPECT_FALSE(HasIssue(report, "visual.defects"));
+    EXPECT_EQ(report.CountBySeverity(model::IssueSeverity::Critical), 1);
+    EXPECT_DOUBLE_EQ(report.score, baseline_score - 30.0) << "Critical 按 30 分计，且只计一次";
+    EXPECT_EQ(report.verdict, "不通过") << "致命画面缺陷不能只落成警告";
 }
 
 // 默认关闭时维度没执行：残留的缺陷（比如调用方手工塞进去的）不能被读成"检出问题"。
