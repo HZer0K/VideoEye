@@ -118,6 +118,26 @@ std::vector<PreflightIssue> PreflightCommand(const QStringList& arguments) {
         }
         local_inputs.append(token);
 
+        // 图片序列的输入是模板（`in_%03d.png`），它本身不是磁盘上的文件；
+        // 要按 -start_number 展开后看目录里有没有帧，否则会把合法的序列输入误报成不存在。
+        //
+        // ffmpeg 的 image2 demuxer 默认从 0 开始，并会在 `-start_number_range`（默认 5）
+        // 范围内找第一个存在的编号，所以这里同样从 start 起试 5 个位置。
+        if (HasSequencePattern(token)) {
+            bool found = false;
+            for (int offset = 0; offset < 5; ++offset) {
+                if (QFileInfo(ExpandSequencePattern(token, place.sequence_start + offset)).isFile()) {
+                    found = true;
+                    break;
+                }
+            }
+            if (!found) {
+                PushIssue(issues, seen, PreflightSeverity::Error, QStringLiteral("input-missing"), token,
+                          QStringLiteral("输入图片序列没有找到任何一帧：%1").arg(token));
+            }
+            continue;
+        }
+
         const QFileInfo info(token);
         if (!info.exists()) {
             PushIssue(issues, seen, PreflightSeverity::Error, QStringLiteral("input-missing"), token,

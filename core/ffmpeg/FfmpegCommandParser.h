@@ -62,6 +62,10 @@ bool IsExplicitProgramPath(const QString& token);
 /// 这类命令既不需要输入也不需要输出，不能按转码命令去挑它的毛病。
 bool IsInformationCommand(const QStringList& arguments);
 
+/// 命令能确定的**输出时长**（只认 `-t`，多个 `-t` 取最小值；支持秒数与 HH:MM:SS）。
+/// 确定不了返回 -1 —— 进度条据此决定百分比的分母，不猜。
+qint64 ExpectedOutputDurationMs(const QStringList& arguments);
+
 /// 信息查询选项的一句话说明；不是已知的查询选项时返回空串。
 QString InformationOptionDescription(const QString& option);
 
@@ -92,6 +96,10 @@ struct FfmpegArgPlacement {
     bool applies_to_input = false;
     int output_index = -1; // role == OutputUrl: 第几个输出（0-based）
     QString output_format; // role == OutputUrl: 落到这个输出上的 -f 值（可能为空）
+    /// 仅 InputUrl / OutputUrl 有意义：该序列目标所在选项组的 -start_number。
+    /// image2 muxer 默认 1、demuxer 默认 0；`-start_number 42` 会让第一张是 ..._042.png。
+    /// 输入侧与输出侧各自独立 —— 一个 `-start_number` 只作用于它后面的那个目标。
+    int sequence_start = 1;
 };
 
 struct FfmpegCommandStructure {
@@ -121,7 +129,24 @@ QString DetectStdoutMediaOutput(const QStringList& arguments);
 /// 只回答"哪些会撞名"，不回答"该不该覆盖" —— 后者要问用户。
 /// 命令结构确定不了（存在归属不明的 token）时一律返回空: 宁可少问一次，
 /// 也不能拿猜出来的路径去覆盖用户的文件。管道/stdout 目标不算（写不到磁盘上）。
-QStringList ExistingOutputTargets(const QStringList& arguments);
+///
+/// 返回的每一项都带**参数下标**：调用方改名时必须按这个下标替换，不能拿路径文本
+/// 去 `indexOf` —— 同一个字符串完全可能也是某个选项的值，改错参数比不改更糟。
+struct OutputTargetConflict {
+    int index = -1;         // 该输出目标在 arguments 里的下标
+    QString target;         // 目标原文（图片序列保留模板）
+    bool sequence = false;  // 是不是图片序列（%d 模板）
+    int sequence_start = 1; // 序列起始序号（来自 -start_number，默认 1）
+};
+
+std::vector<OutputTargetConflict> ExistingOutputTargets(const QStringList& arguments);
+
+/// 路径里带 `%d` / `%03d` 这类序号模式（ffmpeg 的 image2 语法）。
+bool HasSequencePattern(const QString& path);
+
+/// 把序号模式按 index 展开：`out_%03d.png` + 1 → `out_001.png`；`%d` + 12 → `12`。
+/// 没有模式的路径原样返回；模式出现多次时一起换。
+QString ExpandSequencePattern(const QString& path, int index);
 
 } // namespace ffmpeg
 } // namespace videoeye

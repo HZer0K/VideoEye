@@ -1,5 +1,7 @@
 #include "core/ffmpeg/FfmpegProgressTracker.h"
 
+#include <algorithm>
+
 #include <QLatin1Char>
 #include <QLatin1String>
 #include <QStringList>
@@ -159,6 +161,8 @@ bool ParseByteSize(const QString& text, int pos, qint64* out_bytes) {
 void FfmpegProgressTracker::Reset() {
     duration_seen_ = false;
     duration_ms_ = -1;
+    expected_duration_ms_ = -1;
+    completed_ = false;
     position_ms_ = 0;
     fps_ = -1.0;
     size_bytes_ = -1;
@@ -169,11 +173,57 @@ void FfmpegProgressTracker::Reset() {
     }
 }
 
+void FfmpegProgressTracker::SetExpectedDurationMs(qint64 ms) {
+    expected_duration_ms_ = ms > 0 ? ms : -1;
+}
+
+qint64 FfmpegProgressTracker::EffectiveDurationMs() const {
+    if (expected_duration_ms_ > 0 && duration_ms_ > 0) {
+        return std::min(expected_duration_ms_, duration_ms_);
+    }
+    if (expected_duration_ms_ > 0) {
+        return expected_duration_ms_;
+    }
+    return duration_ms_;
+}
+
 bool FfmpegProgressTracker::Feed(const QString& line) {
     if (line.isEmpty()) {
         return false;
     }
     bool changed = false;
+
+    // ---- `-progress` 结构化行 ----
+    // 这些行和旧式进度行可能同时存在（stderr 未加 -nostats 时），解析同一份字段即可。
+    if (line.startsWith(QLatin1String("out_time_us=")) || line.startsWith(QLatin1String("out_time_ms="))) {
+        // ffmpeg 的 out_time_ms 实际就是微秒（历史命名），两个键等价。
+        const int eq = line.indexOf(QLatin1Char('='));
+        bool ok = false;
+        const qint64 micros = line.mid(eq + 1).toLongLong(&ok);
+        if (ok && micros >= 0) {
+            const qint64 ms = micros / 1000;
+            if (ms != position_ms_) {
+                position_ms_ = ms;
+                changed = true;
+            }
+        }
+    }
+    if (line.startsWith(QLatin1String("total_size="))) {
+        const int eq = line.indexOf(QLatin1Char('='));
+        bool ok = false;
+        const qint64 bytes = line.mid(eq + 1).toLongLong(&ok);
+        if (ok && bytes > 0 && bytes != size_bytes_) {
+            size_bytes_ = bytes;
+            changed = true;
+        }
+    }
+    if (line.startsWith(QLatin1String("progress="))) {
+        const bool completed = line.endsWith(QLatin1String("end"));
+        if (completed != completed_) {
+            completed_ = completed;
+            changed = true;
+        }
+    }
 
     // 只认第一个 Duration：多输入（-i a.mp4 -i b.mp4）时后面那个不是这次的总量。
     // 即使第一个是 "N/A" 也照样认下"已经见过"这件事 —— 否则第二个 Duration
@@ -250,10 +300,11 @@ void FfmpegProgressTracker::AppendSpeedSample(double value) {
 }
 
 double FfmpegProgressTracker::percent() const {
-    if (duration_ms_ <= 0) {
+    const qint64 duration = EffectiveDurationMs();
+    if (duration <= 0) {
         return -1.0;
     }
-    double value = 100.0 * static_cast<double>(position_ms_) / static_cast<double>(duration_ms_);
+    double value = 100.0 * static_cast<double>(position_ms_) / static_cast<double>(duration);
     if (value < 0.0) {
         value = 0.0;
     }
@@ -284,14 +335,15 @@ qint64 FfmpegProgressTracker::size_bytes() const {
 
 qint64 FfmpegProgressTracker::eta_ms() const {
     // 没有总时长就没有"还剩多少"；position 还没动时算出来的是满额，没有参考价值。
-    if (duration_ms_ <= 0 || position_ms_ <= 0) {
+    const qint64 duration = EffectiveDurationMs();
+    if (duration <= 0 || position_ms_ <= 0) {
         return -1;
     }
     const double rate = speed();
     if (rate <= 0.0) {
         return -1;
     }
-    const qint64 remaining_ms = duration_ms_ - position_ms_;
+    const qint64 remaining_ms = duration - position_ms_;
     if (remaining_ms <= 0) {
         return 0;
     }
@@ -303,11 +355,12 @@ FfmpegProgressSnapshot FfmpegProgressTracker::Snapshot() const {
     FfmpegProgressSnapshot snapshot;
     snapshot.percent = percent();
     snapshot.position_ms = position_ms_;
-    snapshot.duration_ms = duration_ms_;
+    snapshot.duration_ms = EffectiveDurationMs();
     snapshot.speed = speed();
     snapshot.fps = fps_;
     snapshot.size_bytes = size_bytes_;
     snapshot.eta_ms = eta_ms();
+    snapshot.completed = completed_;
     return snapshot;
 }
 
@@ -316,7 +369,8 @@ QString FfmpegProgressTracker::position_text() const {
 }
 
 QString FfmpegProgressTracker::duration_text() const {
-    return duration_ms_ > 0 ? FormatProgressClock(duration_ms_) : QString();
+    const qint64 duration = EffectiveDurationMs();
+    return duration > 0 ? FormatProgressClock(duration) : QString();
 }
 
 QString FormatProgressClock(qint64 ms) {
@@ -412,6 +466,26 @@ QString FormatProgressDetail(const FfmpegProgressSnapshot& snapshot) {
         parts << QStringLiteral("预计还需 %1").arg(FormatProgressClock(snapshot.eta_ms));
     }
     return parts.join(QStringLiteral(" · "));
+}
+
+bool IsProgressReportLine(const QString& line) {
+    // 结构化行每行只有一个 key=value（值可能带空格，例如 `speed=   0x`）；
+    // 旧式进度行是 `frame= 120 fps=60 q=28.0 time=...`，一行里多个 '='。
+    // 用 '=' 的个数区分，比"有没有空格"可靠。
+    if (line.count(QLatin1Char('=')) != 1) {
+        return false;
+    }
+    // `-progress` 每个周期输出一组固定的 key=value；日志区不该被它们刷屏。
+    static const char* const kKeys[] = {
+        "frame=",       "fps=",      "stream_",     "bitrate=",     "total_size=", "out_time_us=",
+        "out_time_ms=", "out_time=", "dup_frames=", "drop_frames=", "speed=",      "progress=",
+    };
+    for (const char* key : kKeys) {
+        if (line.startsWith(QLatin1String(key))) {
+            return true;
+        }
+    }
+    return false;
 }
 
 } // namespace ffmpeg

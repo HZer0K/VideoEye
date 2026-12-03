@@ -33,6 +33,7 @@ using videoeye::ffmpeg::ComposeInsertion;
 using videoeye::ffmpeg::DefaultOutputPath;
 using videoeye::ffmpeg::DetectStdoutMediaOutput;
 using videoeye::ffmpeg::ExistingOutputTargets;
+using videoeye::ffmpeg::ExpectedOutputDurationMs;
 using videoeye::ffmpeg::FfmpegArgRole;
 using videoeye::ffmpeg::FfmpegCapabilityCache;
 using videoeye::ffmpeg::FfmpegCatalogEntry;
@@ -58,6 +59,7 @@ using videoeye::ffmpeg::FormatProgressSummary;
 using videoeye::ffmpeg::InformationOptionDescription;
 using videoeye::ffmpeg::IsExplicitProgramPath;
 using videoeye::ffmpeg::IsInformationCommand;
+using videoeye::ffmpeg::IsProgressReportLine;
 using videoeye::ffmpeg::LooksLikeFfmpegProgram;
 using videoeye::ffmpeg::ParseCommandLine;
 
@@ -452,23 +454,56 @@ TEST(FfmpegCommandParser, ExistingOutputTargetsOnlyReportsRealFiles) {
     }
     const QString absent = dir.filePath(QStringLiteral("new.mp4"));
 
-    EXPECT_EQ(ExistingOutputTargets({QStringLiteral("-i"), QStringLiteral("in.mp4"), existing, absent}),
-              QStringList{existing});
+    const QStringList args = {QStringLiteral("-i"), QStringLiteral("in.mp4"), existing, absent};
+    const auto conflicts = ExistingOutputTargets(args);
+    ASSERT_EQ(1u, conflicts.size());
+    EXPECT_EQ(existing, conflicts.front().target);
+    // 下标必须指向真正的输出参数，改名时按它替换（不能按路径文本 indexOf）
+    EXPECT_EQ(2, conflicts.front().index);
+    EXPECT_FALSE(conflicts.front().sequence);
 
     // 结构不明时宁可少问一次: 猜出来的"输出路径"绝不能拿去做覆盖确认
-    // （未收录选项 + 它后面就是最后一个裸 token —— 无法判断那是值还是输出）
     EXPECT_TRUE(ExistingOutputTargets(
                     {QStringLiteral("-i"), QStringLiteral("in.mp4"), QStringLiteral("-zzz-unknown"), existing})
-                    .isEmpty());
+                    .empty());
 
     // 管道目标没有磁盘文件可撞名
     EXPECT_TRUE(ExistingOutputTargets({QStringLiteral("-i"), QStringLiteral("in.mp4"), QStringLiteral("-f"),
                                        QStringLiteral("null"), QStringLiteral("-")})
-                    .isEmpty());
+                    .empty());
 
     // 没有 -y 时页面才会问；这条只验"哪些文件会撞名"，不替调用方做决定
-    EXPECT_EQ(ExistingOutputTargets({QStringLiteral("-y"), QStringLiteral("-i"), QStringLiteral("in.mp4"), existing}),
-              QStringList{existing});
+    const auto with_y =
+        ExistingOutputTargets({QStringLiteral("-y"), QStringLiteral("-i"), QStringLiteral("in.mp4"), existing});
+    ASSERT_EQ(1u, with_y.size());
+    EXPECT_EQ(existing, with_y.front().target);
+}
+
+TEST(FfmpegCommandParser, ExistingOutputTargetsIncludesSequenceFrames) {
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    const QString frame1 = dir.filePath(QStringLiteral("frame_001.png"));
+    const QString frame42 = dir.filePath(QStringLiteral("frame_042.png"));
+    for (const QString& path : {frame1, frame42}) {
+        QFile file(path);
+        ASSERT_TRUE(file.open(QIODevice::WriteOnly));
+        file.write("x");
+    }
+    const QString pattern = dir.filePath(QStringLiteral("frame_%03d.png"));
+
+    // 输出序列默认从 1 开始：只要磁盘上有 >=1 的帧，ffmpeg 写到那一张时就会问覆盖
+    const auto no_start = ExistingOutputTargets({QStringLiteral("-i"), QStringLiteral("in.mp4"), pattern});
+    ASSERT_EQ(1u, no_start.size());
+    EXPECT_TRUE(no_start.front().sequence);
+    EXPECT_EQ(1, no_start.front().sequence_start);
+
+    const auto with_start = ExistingOutputTargets({QStringLiteral("-i"), QStringLiteral("in.mp4"),
+                                                   QStringLiteral("-start_number"), QStringLiteral("42"), pattern});
+    ASSERT_EQ(1u, with_start.size());
+    EXPECT_TRUE(with_start.front().sequence);
+    EXPECT_EQ(42, with_start.front().sequence_start);
+    // 下标是输出目标的参数下标（-start_number 42 占两个位置）
+    EXPECT_EQ(4, with_start.front().index);
 }
 
 // ===================== 字典 =====================
@@ -1310,6 +1345,75 @@ TEST(FfmpegProgressTracker, ClockFormatSwitchesAtOneHour) {
     EXPECT_EQ(QStringLiteral("59:59"), FormatProgressClock(59 * 60 * 1000 + 59000));
     EXPECT_EQ(QStringLiteral("1:00:00"), FormatProgressClock(3600 * 1000));
     EXPECT_EQ(QStringLiteral("00:00"), FormatProgressClock(-5)); // 负值按 0
+}
+
+// ===================== 结构化进度（-progress pipe:1） =====================
+
+TEST(FfmpegProgressTracker, StructuredOutTimeUsDrivesPosition) {
+    FfmpegProgressTracker tracker;
+    tracker.Feed(QStringLiteral("  Duration: 00:00:10.00, start: 0.000000, bitrate: 1 kb/s"));
+    // ffmpeg 的 out_time_ms 实际是微秒，两个键等价
+    EXPECT_TRUE(tracker.Feed(QStringLiteral("out_time_us=4000000")));
+    EXPECT_EQ(4000, tracker.position_ms());
+    EXPECT_NEAR(40.0, tracker.percent(), 0.001);
+
+    EXPECT_TRUE(tracker.Feed(QStringLiteral("total_size=1024")));
+    EXPECT_EQ(1024, tracker.size_bytes());
+    EXPECT_TRUE(tracker.Feed(QStringLiteral("speed=2.0x")));
+    EXPECT_NEAR(2.0, tracker.speed(), 0.001);
+}
+
+TEST(FfmpegProgressTracker, ExpectedDurationFixesTrimPercentage) {
+    // 截取 5 秒片段：输入总时长 60 秒，但这次只产出 5 秒 —— 分母必须是 -t
+    FfmpegProgressTracker tracker;
+    tracker.SetExpectedDurationMs(5000);
+    tracker.Feed(QStringLiteral("  Duration: 00:01:00.00, start: 0.000000, bitrate: 1 kb/s"));
+    tracker.Feed(QStringLiteral("out_time_us=2500000"));
+    EXPECT_EQ(5000, tracker.duration_ms()); // 取 -t，而不是输入的 60 秒
+    EXPECT_NEAR(50.0, tracker.percent(), 0.001);
+}
+
+TEST(FfmpegProgressTracker, ExpectedDurationTakesShorterInput) {
+    // -t 比输入还长时，实际输出到输入结束就停了，分母取两者较小值
+    FfmpegProgressTracker tracker;
+    tracker.SetExpectedDurationMs(60000);
+    tracker.Feed(QStringLiteral("  Duration: 00:00:10.00, start: 0.000000, bitrate: 1 kb/s"));
+    EXPECT_EQ(10000, tracker.duration_ms());
+}
+
+TEST(FfmpegProgressTracker, StructuredProgressEndMarksCompleted) {
+    FfmpegProgressTracker tracker;
+    EXPECT_FALSE(tracker.completed());
+    tracker.Feed(QStringLiteral("progress=continue"));
+    EXPECT_FALSE(tracker.completed());
+    tracker.Feed(QStringLiteral("progress=end"));
+    EXPECT_TRUE(tracker.completed());
+}
+
+TEST(FfmpegProgressTracker, RecognizesOnlyStructuredProgressLines) {
+    EXPECT_TRUE(IsProgressReportLine(QStringLiteral("out_time_us=123")));
+    EXPECT_TRUE(IsProgressReportLine(QStringLiteral("speed=4.24x")));
+    EXPECT_TRUE(IsProgressReportLine(QStringLiteral("progress=continue")));
+    EXPECT_TRUE(IsProgressReportLine(QStringLiteral("total_size=1024")));
+    // 普通日志不能当成进度行去吞掉
+    EXPECT_FALSE(IsProgressReportLine(QStringLiteral("frame=  120 fps= 60 q=28.0 time=00:00:04.00")));
+    EXPECT_FALSE(IsProgressReportLine(QStringLiteral("Output #0, mp4, to 'out.mp4':")));
+}
+
+TEST(FfmpegCommandParser, ExpectedOutputDurationFromTrimArguments) {
+    EXPECT_EQ(5000, ExpectedOutputDurationMs({QStringLiteral("-i"), QStringLiteral("in.mp4"), QStringLiteral("-t"),
+                                              QStringLiteral("5"), QStringLiteral("out.mp4")}));
+    // HH:MM:SS 写法
+    EXPECT_EQ(90500, ExpectedOutputDurationMs({QStringLiteral("-ss"), QStringLiteral("10"), QStringLiteral("-i"),
+                                               QStringLiteral("in.mp4"), QStringLiteral("-t"),
+                                               QStringLiteral("00:01:30.5"), QStringLiteral("out.mp4")}));
+    // 多个 -t 取更短的那个
+    EXPECT_EQ(3000, ExpectedOutputDurationMs({QStringLiteral("-t"), QStringLiteral("5"), QStringLiteral("-i"),
+                                              QStringLiteral("in.mp4"), QStringLiteral("-t"), QStringLiteral("3"),
+                                              QStringLiteral("out.mp4")}));
+    // 没有 -t 就不知道
+    EXPECT_EQ(-1,
+              ExpectedOutputDurationMs({QStringLiteral("-i"), QStringLiteral("in.mp4"), QStringLiteral("out.mp4")}));
 }
 
 } // namespace

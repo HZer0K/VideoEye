@@ -32,11 +32,12 @@ namespace ffmpeg {
 struct FfmpegProgressSnapshot {
     double percent = -1.0;   ///< 0..100；-1 = 总时长未知
     qint64 position_ms = 0;  ///< 已处理时长
-    qint64 duration_ms = -1; ///< 输入总时长；-1 = 未知
+    qint64 duration_ms = -1; ///< 用于计算百分比的分母；-1 = 未知
     double speed = -1.0;     ///< 处理速度（媒体秒 / 墙钟秒）；-1 = 未知
     double fps = -1.0;       ///< 帧率；-1 = 未知
     qint64 size_bytes = -1;  ///< 已写入字节（ffmpeg 只给到 0.1 精度，是近似值）
     qint64 eta_ms = -1;      ///< 预计还需多久；-1 = 算不出来
+    bool completed = false;  ///< 收到 `-progress` 的 progress=end
 };
 
 class FfmpegProgressTracker {
@@ -44,16 +45,25 @@ public:
     void Reset();
 
     /// 喂一行输出。返回 true 表示有字段变了（界面可以刷新一次）。
+    /// 同时支持 stderr 的旧式进度行与 `-progress` 的 key=value 结构化行。
     bool Feed(const QString& line);
 
+    /// 显式指定这次输出的总时长（例如命令里写了 `-t 10`）。
+    /// 设了之后百分比以它为分母；若 stderr 又给出更短的输入时长，取两者较小值。
+    /// 传 -1 清除。
+    void SetExpectedDurationMs(qint64 ms);
+
     bool duration_known() const {
-        return duration_ms_ > 0;
+        return EffectiveDurationMs() > 0;
     }
     qint64 duration_ms() const {
-        return duration_ms_;
+        return EffectiveDurationMs();
     }
     qint64 position_ms() const {
         return position_ms_;
+    }
+    bool completed() const {
+        return completed_;
     }
 
     /// 0..100；没有总时长（流 / N/A）时返回 -1，不猜。
@@ -80,9 +90,13 @@ public:
 
 private:
     void AppendSpeedSample(double value);
+    /// 百分比/剩余时间用的分母：显式 -t 与输入时长都已知时取较小值。
+    qint64 EffectiveDurationMs() const;
 
     bool duration_seen_ = false; ///< 是否已遇到过 Duration: 行（哪怕是 N/A）
     qint64 duration_ms_ = -1;
+    qint64 expected_duration_ms_ = -1; ///< 来自 -t 的输出时长；-1 = 没给
+    bool completed_ = false;           ///< 收到 progress=end
     qint64 position_ms_ = 0;
     double fps_ = -1.0;
     qint64 size_bytes_ = -1;
@@ -108,6 +122,10 @@ QString FormatProgressSummary(const FfmpegProgressSnapshot& snapshot);
 
 /// 悬停提示用的完整一行（含帧率与已写入大小）；字段未知的段自动省略。
 QString FormatProgressDetail(const FfmpegProgressSnapshot& snapshot);
+
+/// 这一行是不是 `-progress` 输出的结构化进度（key=value）。
+/// 界面据此把这类行喂给进度解析，但**不写进日志区** —— 否则一秒几十行会把日志刷满。
+bool IsProgressReportLine(const QString& line);
 
 } // namespace ffmpeg
 } // namespace videoeye

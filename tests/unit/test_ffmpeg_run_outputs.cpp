@@ -12,13 +12,16 @@
 
 #include <gtest/gtest.h>
 
+#include "core/ffmpeg/FfmpegCommandParser.h"
 #include "core/ffmpeg/FfmpegRunOutputs.h"
 
+using videoeye::ffmpeg::CaptureRunOutputBaseline;
 using videoeye::ffmpeg::CollectRunOutputs;
 using videoeye::ffmpeg::ExpandSequencePattern;
 using videoeye::ffmpeg::FfmpegRunOutputs;
 using videoeye::ffmpeg::HasSequencePattern;
 using videoeye::ffmpeg::RevealDirectory;
+using videoeye::ffmpeg::RunOutputState;
 
 namespace {
 
@@ -27,6 +30,17 @@ QString Touch(const QTemporaryDir& dir, const QString& name) {
     const QString path = dir.filePath(name);
     QFile file(path);
     if (file.open(QIODevice::WriteOnly)) {
+        file.close();
+    }
+    return path;
+}
+
+/// 写入指定内容（用于制造"大小变了"的证据）
+QString WriteFile(const QTemporaryDir& dir, const QString& name, const QByteArray& content) {
+    const QString path = dir.filePath(name);
+    QFile file(path);
+    if (file.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+        file.write(content);
         file.close();
     }
     return path;
@@ -120,6 +134,96 @@ TEST(FfmpegRunOutputs, SequenceReportsFirstExistingFrame) {
     EXPECT_EQ(first, outputs.files.front());
     EXPECT_TRUE(outputs.has_sequence);
     EXPECT_TRUE(outputs.missing.empty()) << Joined(outputs.missing);
+}
+
+TEST(FfmpegRunOutputs, SequenceHonorsStartNumber) {
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    const QString pattern = dir.filePath(QStringLiteral("frame_%03d.png"));
+    const QString frame42 = Touch(dir, QStringLiteral("frame_042.png"));
+
+    // -start_number 写在输入之后 → 作用于输出序列
+    const auto outputs = CollectRunOutputs({QStringLiteral("-i"), dir.filePath(QStringLiteral("in.mp4")),
+                                            QStringLiteral("-start_number"), QStringLiteral("42"), pattern});
+    ASSERT_EQ(1, outputs.files.size()) << Joined(outputs.files);
+    EXPECT_EQ(frame42, outputs.files.front());
+    EXPECT_TRUE(outputs.missing.empty()) << Joined(outputs.missing);
+}
+
+TEST(FfmpegRunOutputs, UnchangedOldFileIsNotThisRunsProduct) {
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    const QString out = Touch(dir, QStringLiteral("out.mp4"));
+    const QStringList args = {QStringLiteral("-i"), dir.filePath(QStringLiteral("in.mp4")), out};
+
+    const auto baseline = CaptureRunOutputBaseline(args);
+    const auto outputs = CollectRunOutputs(args, baseline);
+    // -n 拒绝覆盖 / 未写入时，旧文件还在，但它不是本次产物
+    EXPECT_TRUE(outputs.files.empty()) << Joined(outputs.files);
+    ASSERT_EQ(1, outputs.unchanged.size());
+    EXPECT_EQ(out, outputs.unchanged.front());
+    ASSERT_EQ(1u, outputs.entries.size());
+    EXPECT_EQ(RunOutputState::Unchanged, outputs.entries.front().state);
+}
+
+TEST(FfmpegRunOutputs, FileCreatedAfterBaselineIsNew) {
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    const QString out = dir.filePath(QStringLiteral("new.mp4"));
+    const QStringList args = {QStringLiteral("-i"), dir.filePath(QStringLiteral("in.mp4")), out};
+
+    const auto baseline = CaptureRunOutputBaseline(args);
+    Touch(dir, QStringLiteral("new.mp4"));
+    const auto outputs = CollectRunOutputs(args, baseline);
+    ASSERT_EQ(1, outputs.files.size()) << Joined(outputs.files);
+    ASSERT_EQ(1u, outputs.entries.size());
+    EXPECT_EQ(RunOutputState::New, outputs.entries.front().state);
+}
+
+TEST(FfmpegRunOutputs, FileRewrittenAfterBaselineIsUpdated) {
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    const QString out = WriteFile(dir, QStringLiteral("out.mp4"), "old");
+    const QStringList args = {QStringLiteral("-i"), dir.filePath(QStringLiteral("in.mp4")), out};
+
+    const auto baseline = CaptureRunOutputBaseline(args);
+    WriteFile(dir, QStringLiteral("out.mp4"), "a much longer new payload");
+    const auto outputs = CollectRunOutputs(args, baseline);
+    ASSERT_EQ(1, outputs.files.size()) << Joined(outputs.files);
+    ASSERT_EQ(1u, outputs.entries.size());
+    EXPECT_EQ(RunOutputState::Updated, outputs.entries.front().state);
+}
+
+TEST(FfmpegRunOutputs, StoppedRunMarksLeftoversAsCanceled) {
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    const QString out = dir.filePath(QStringLiteral("partial.mp4"));
+    const QStringList args = {QStringLiteral("-i"), dir.filePath(QStringLiteral("in.mp4")), out};
+
+    const auto baseline = CaptureRunOutputBaseline(args);
+    Touch(dir, QStringLiteral("partial.mp4"));
+    const auto outputs = CollectRunOutputs(args, baseline, true);
+    ASSERT_EQ(1, outputs.files.size()) << Joined(outputs.files);
+    ASSERT_EQ(1u, outputs.entries.size());
+    EXPECT_EQ(RunOutputState::LeftByCancel, outputs.entries.front().state);
+}
+
+TEST(FfmpegRunOutputs, UnreliableBaselineDoesNotClaimOldFile) {
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    const QString out = Touch(dir, QStringLiteral("out.mp4"));
+    // 末尾的未知选项 + 悬空 token 让结构不确定：枚举不出可靠输出集，基线标记为不可信。
+    const QStringList args = {QStringLiteral("-i"), dir.filePath(QStringLiteral("in.mp4")), out,
+                              QStringLiteral("-zzz-unknown"), QStringLiteral("junk")};
+
+    const auto baseline = CaptureRunOutputBaseline(args);
+    EXPECT_FALSE(baseline.reliable);
+    const auto outputs = CollectRunOutputs(args, baseline);
+    // 旧文件还在，但不能说成"本次新建"
+    EXPECT_TRUE(outputs.files.empty()) << Joined(outputs.files);
+    EXPECT_FALSE(outputs.unchanged.empty());
+    ASSERT_EQ(1u, outputs.entries.size());
+    EXPECT_EQ(RunOutputState::Unchanged, outputs.entries.front().state);
 }
 
 TEST(FfmpegRunOutputs, SequenceWithoutAnyFrameIsMissing) {

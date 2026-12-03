@@ -3,6 +3,7 @@
 #include <QFileInfo>
 
 #include "core/ffmpeg/FfmpegCommandCatalog.h"
+#include "core/ffmpeg/FfmpegRunOutputs.h"
 
 namespace videoeye {
 namespace ffmpeg {
@@ -117,6 +118,35 @@ bool HasUnclaimedBareTokenAfter(const QStringList& arguments, int from) {
     return false;
 }
 
+// `-t` 的值：纯秒数（10 / 1.5）或 HH:MM:SS(.ms)。转成毫秒。
+bool ParseDurationTokenMs(const QString& text, qint64* out_ms) {
+    bool ok = false;
+    const double seconds = text.toDouble(&ok);
+    if (ok) {
+        if (seconds < 0.0) {
+            return false;
+        }
+        *out_ms = static_cast<qint64>(seconds * 1000.0 + 0.5);
+        return true;
+    }
+
+    const QStringList parts = text.split(QLatin1Char(':'));
+    if (parts.size() < 2 || parts.size() > 3) {
+        return false;
+    }
+    double total_seconds = 0.0;
+    for (const QString& part : parts) {
+        bool part_ok = false;
+        const double value = part.toDouble(&part_ok);
+        if (!part_ok || value < 0.0) {
+            return false;
+        }
+        total_seconds = total_seconds * 60.0 + value;
+    }
+    *out_ms = static_cast<qint64>(total_seconds * 1000.0 + 0.5);
+    return true;
+}
+
 // 只产出文本的信息查询命令。它们天生没有输入也没有输出。
 struct InfoOption {
     const char* name;
@@ -145,6 +175,60 @@ const InfoOption kInfoOptions[] = {
 };
 
 } // namespace
+
+bool HasSequencePattern(const QString& path) {
+    // ffmpeg 的 image2 语法：%d / %3d / %03d。这里只看有没有，不解析宽度。
+    for (int i = 0; i + 1 < path.size(); ++i) {
+        if (path.at(i) != QLatin1Char('%')) {
+            continue;
+        }
+        int j = i + 1;
+        while (j < path.size() && path.at(j).isDigit()) {
+            ++j;
+        }
+        if (j < path.size() && path.at(j) == QLatin1Char('d')) {
+            return true;
+        }
+    }
+    return false;
+}
+
+QString ExpandSequencePattern(const QString& path, int index) {
+    if (index < 0 || !HasSequencePattern(path)) {
+        return path;
+    }
+
+    QString out;
+    out.reserve(path.size() + 4);
+    for (int i = 0; i < path.size(); ++i) {
+        const QChar ch = path.at(i);
+        if (ch != QLatin1Char('%')) {
+            out.append(ch);
+            continue;
+        }
+        int j = i + 1;
+        while (j < path.size() && path.at(j).isDigit()) {
+            ++j;
+        }
+        if (j >= path.size() || path.at(j) != QLatin1Char('d')) {
+            out.append(ch); // 不是序号模式（例如 %s），原样留着
+            continue;
+        }
+
+        const QString digits = path.mid(i + 1, j - i - 1);
+        QString number = QString::number(index);
+        if (!digits.isEmpty()) {
+            // %03d 的宽度 = 数字部分的数值（"03" → 3），不足左补 0
+            const int width = digits.toInt();
+            while (number.size() < width) {
+                number.prepend(QLatin1Char('0'));
+            }
+        }
+        out.append(number);
+        i = j; // 跳过模式本身（循环末尾还会 ++i，正好落到 'd' 之后）
+    }
+    return out;
+}
 
 bool LooksLikeFfmpegProgram(const QString& token) {
     return ClassifyProgramToken(token) == FfmpegToolKind::Ffmpeg;
@@ -182,6 +266,28 @@ QString InformationOptionDescription(const QString& option) {
         }
     }
     return QString();
+}
+
+qint64 ExpectedOutputDurationMs(const QStringList& arguments) {
+    qint64 result = -1;
+    for (int i = 0; i + 1 < arguments.size(); ++i) {
+        if (arguments.at(i) != QLatin1String("-t")) {
+            continue;
+        }
+        const QString& value = arguments.at(i + 1);
+        if (value.startsWith(QLatin1Char('-'))) {
+            continue;
+        }
+        qint64 ms = -1;
+        if (!ParseDurationTokenMs(value, &ms) || ms <= 0) {
+            continue;
+        }
+        // 多个 -t（输入侧 + 输出侧）同时存在时，实际输出取更短的那个。
+        if (result < 0 || ms < result) {
+            result = ms;
+        }
+    }
+    return result;
 }
 
 ParsedCommand ParseCommandLine(const QString& text) {
@@ -288,6 +394,10 @@ FfmpegCommandStructure AnalyzeCommandStructure(const QStringList& arguments) {
     int inputs_seen = 0;
     int outputs_seen = 0;
     QString pending_output_format; // 尚未落地的那个输出组当前的 -f 值
+    int pending_input_start = 0;   // 尚未落地的输入组 -start_number（demuxer 默认 0）
+    bool has_pending_input_start = false;
+    int pending_output_start = 1; // 尚未落地的输出组 -start_number（muxer 默认 1）
+    bool has_pending_output_start = false;
 
     for (int i = 0; i < n; ++i) {
         const QString token = arguments.at(i);
@@ -302,6 +412,10 @@ FfmpegCommandStructure AnalyzeCommandStructure(const QStringList& arguments) {
             }
             place.value_index = i + 1;
             out.args[static_cast<size_t>(i + 1)].role = FfmpegArgRole::InputUrl;
+            // 输入侧的 -start_number 只作用于它后面的这一个输入（ffmpeg 输入选项不跨组残留）。
+            // image2 demuxer 的默认起始序号是 0（与输出 muxer 的 1 不同）。
+            out.args[static_cast<size_t>(i + 1)].sequence_start = has_pending_input_start ? pending_input_start : 0;
+            has_pending_input_start = false;
             ++inputs_seen;
             ++i;
             continue;
@@ -331,6 +445,20 @@ FfmpegCommandStructure AnalyzeCommandStructure(const QStringList& arguments) {
                     place.applies_to_input = (FindNextSignificant(arguments, i + 2) == NextSignificant::Input);
                     if (!place.applies_to_input) {
                         pending_output_format = arguments.at(i + 1);
+                    }
+                } else if (token == QLatin1String("-start_number")) {
+                    // 与 -f 同一套归属判据：后面先遇到 -i 就是输入序列的起始序号，
+                    // 否则归给下一个输出序列。输入侧/输出侧各自独立，互不覆盖。
+                    bool ok = false;
+                    const int parsed = arguments.at(i + 1).toInt(&ok);
+                    if (ok && parsed >= 0) {
+                        if (FindNextSignificant(arguments, i + 2) == NextSignificant::Input) {
+                            pending_input_start = parsed;
+                            has_pending_input_start = true;
+                        } else {
+                            pending_output_start = parsed;
+                            has_pending_output_start = true;
+                        }
                     }
                 }
                 ++i;
@@ -364,7 +492,9 @@ FfmpegCommandStructure AnalyzeCommandStructure(const QStringList& arguments) {
         place.role = FfmpegArgRole::OutputUrl;
         place.output_index = outputs_seen++;
         place.output_format = pending_output_format;
+        place.sequence_start = has_pending_output_start ? pending_output_start : 1;
         pending_output_format.clear();
+        has_pending_output_start = false;
     }
 
     out.input_count = inputs_seen;
@@ -396,8 +526,8 @@ QString DetectStdoutMediaOutput(const QStringList& arguments) {
     return QString();
 }
 
-QStringList ExistingOutputTargets(const QStringList& arguments) {
-    QStringList existing;
+std::vector<OutputTargetConflict> ExistingOutputTargets(const QStringList& arguments) {
+    std::vector<OutputTargetConflict> existing;
     const FfmpegCommandStructure structure = AnalyzeCommandStructure(arguments);
     if (!structure.complete) {
         return existing; // 结构不明 → 不拿猜出来的路径去问"要覆盖吗"
@@ -410,9 +540,16 @@ QStringList ExistingOutputTargets(const QStringList& arguments) {
         if (IsPipeOutputTarget(target)) {
             continue; // 管道/stdout 没有磁盘文件可撞名
         }
+        if (HasSequencePattern(target)) {
+            // 序列模板本身不是文件，必须按序号展开后去看磁盘上有没有帧。
+            if (HasSequenceFrameOnDisk(target, place.sequence_start)) {
+                existing.push_back({place.index, target, true, place.sequence_start});
+            }
+            continue;
+        }
         const QFileInfo info(target);
-        if (info.exists() && info.isFile() && !existing.contains(target)) {
-            existing.append(target);
+        if (info.exists() && info.isFile()) {
+            existing.push_back({place.index, target, false, place.sequence_start});
         }
     }
     return existing;

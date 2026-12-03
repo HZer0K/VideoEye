@@ -178,6 +178,8 @@ private:
     QPushButton* open_dir_button_ = nullptr;
     QPushButton* open_media_button_ = nullptr;
     ffmpeg::FfmpegRunOutputs last_outputs_;
+    /// 运行前的磁盘快照：跑完后用它区分"本次新建/更新"与"旧文件没变"。
+    ffmpeg::RunOutputBaseline last_output_baseline_;
     /// 上一次运行是否正常结束（决定"产出"还是"未正常结束的残留"）
     bool last_run_finished_ = false;
     QPushButton* run_button_ = nullptr;

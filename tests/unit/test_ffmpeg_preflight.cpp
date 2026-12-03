@@ -193,4 +193,39 @@ TEST(FfmpegPreflightTargets, DistinguishesLocalFilesFromStreamsAndUrls) {
     EXPECT_FALSE(IsLocalPathTarget(QString()));
 }
 
+TEST_F(FfmpegCommandPreflight, InputSequenceUsesRealFrames) {
+    // 图片序列输入是模板，本身不是文件；目录里有帧就该放过
+    QFile frame(Path(QStringLiteral("in_001.png")));
+    ASSERT_TRUE(frame.open(QIODevice::WriteOnly));
+    frame.close();
+
+    const auto issues =
+        PreflightCommand({QStringLiteral("-i"), Path(QStringLiteral("in_%03d.png")), Path(QStringLiteral("out.mp4"))});
+    EXPECT_TRUE(issues.empty()) << IdsOf(issues).toStdString();
+}
+
+TEST_F(FfmpegCommandPreflight, InputSequenceHonorsStartNumber) {
+    QFile frame(Path(QStringLiteral("in_042.png")));
+    ASSERT_TRUE(frame.open(QIODevice::WriteOnly));
+    frame.close();
+
+    // 默认从 1 开始 → 找不到 in_001.png
+    const auto without_start =
+        PreflightCommand({QStringLiteral("-i"), Path(QStringLiteral("in_%03d.png")), Path(QStringLiteral("out.mp4"))});
+    EXPECT_TRUE(HasIssue(without_start, QStringLiteral("input-missing"))) << IdsOf(without_start).toStdString();
+
+    // -start_number 42 写在 -i 之前 → 输入序列从 42 开始
+    const auto with_start =
+        PreflightCommand({QStringLiteral("-start_number"), QStringLiteral("42"), QStringLiteral("-i"),
+                          Path(QStringLiteral("in_%03d.png")), Path(QStringLiteral("out.mp4"))});
+    EXPECT_TRUE(with_start.empty()) << IdsOf(with_start).toStdString();
+}
+
+TEST_F(FfmpegCommandPreflight, MissingInputSequenceReported) {
+    const auto issues = PreflightCommand(
+        {QStringLiteral("-i"), Path(QStringLiteral("nope_%03d.png")), Path(QStringLiteral("out.mp4"))});
+    ASSERT_EQ(1u, issues.size()) << IdsOf(issues).toStdString();
+    EXPECT_EQ(QStringLiteral("input-missing"), issues.front().id);
+}
+
 } // namespace

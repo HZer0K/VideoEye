@@ -720,36 +720,79 @@ void FfmpegPanel::OnOpenOutputMedia() {
 }
 
 void FfmpegPanel::RefreshResultActions() {
-    const bool has_output = !last_outputs_.files.isEmpty();
-    result_actions_->setVisible(has_output);
-    if (!has_output) {
+    const bool has_produced = !last_outputs_.files.isEmpty();
+    const bool has_unchanged = !last_outputs_.unchanged.isEmpty();
+    result_actions_->setVisible(has_produced || has_unchanged);
+    if (!has_produced && !has_unchanged) {
         return;
     }
 
-    const QString first = QFileInfo(last_outputs_.files.front()).fileName();
-    // 文件名可能很长，这一行还要留给两个按钮：截一下，完整路径进 tooltip
-    const QString shown = first.size() > 40 ? first.left(37) + QStringLiteral("…") : first;
-    QString text = last_run_finished_ ? tr("本次产出: %1").arg(shown)
-                                      // 失败/被停止时也可能留下半个文件，说清楚比藏起来好
-                                      : tr("已生成（未正常结束，可能不完整）: %1").arg(shown);
-    if (last_outputs_.files.size() > 1) {
-        text += tr(" 等 %1 个文件").arg(last_outputs_.files.size());
-    }
-    result_label_->setText(text);
+    const auto state_label = [](ffmpeg::RunOutputState state) -> QString {
+        switch (state) {
+        case ffmpeg::RunOutputState::New:
+            return tr("新建");
+        case ffmpeg::RunOutputState::Updated:
+            return tr("已更新");
+        case ffmpeg::RunOutputState::LeftByCancel:
+            return tr("已停止，可能不完整");
+        case ffmpeg::RunOutputState::Unchanged:
+            return tr("未变化");
+        case ffmpeg::RunOutputState::Missing:
+            return tr("缺失");
+        }
+        return QString();
+    };
 
-    // 完整路径进 tooltip：命令区这一行放不下长路径，但用户经常要复制它
-    result_label_->setToolTip(last_outputs_.files.join(QLatin1Char('\n')));
+    if (has_produced) {
+        const QString first_path = last_outputs_.files.front();
+        const QString first = QFileInfo(first_path).fileName();
+        // 文件名可能很长，这一行还要留给两个按钮：截一下，完整路径进 tooltip
+        const QString shown = first.size() > 40 ? first.left(37) + QStringLiteral("…") : first;
+        ffmpeg::RunOutputState first_state = ffmpeg::RunOutputState::New;
+        for (const ffmpeg::RunOutputEntry& entry : last_outputs_.entries) {
+            if (entry.path == first_path) {
+                first_state = entry.state;
+                break;
+            }
+        }
+        QString text = last_run_finished_ ? tr("本次产出: %1（%2）").arg(shown, state_label(first_state))
+                                          // 失败/被停止时也可能留下半个文件，说清楚比藏起来好
+                                          : tr("运行未正常结束，留下: %1（%2）").arg(shown, state_label(first_state));
+        if (last_outputs_.files.size() > 1) {
+            text += tr(" 等 %1 个文件").arg(last_outputs_.files.size());
+        }
+        if (has_unchanged) {
+            text += tr("；另有 %1 个旧文件未变化").arg(last_outputs_.unchanged.size());
+        }
+        result_label_->setText(text);
+    } else {
+        // 关键修正：输出路径存在 ≠ 这次产出了东西。旧文件没被覆盖时必须明说，
+        // 不能把它当成"本次产出"交给"打开产出"或转换图谱。
+        result_label_->setText(tr("没有生成新文件：%1 个输出已存在且未变化（是旧文件，不是本次产物）")
+                                   .arg(last_outputs_.unchanged.size()));
+    }
+
+    // 完整路径 + 归属状态进 tooltip：命令区这一行放不下长路径，但用户经常要复制它
+    QStringList tips;
+    for (const ffmpeg::RunOutputEntry& entry : last_outputs_.entries) {
+        tips << tr("%1 ［%2］").arg(entry.path, state_label(entry.state));
+    }
+    if (tips.isEmpty()) {
+        tips = last_outputs_.unchanged;
+    }
+    result_label_->setToolTip(tips.join(QLatin1Char('\n')));
     open_dir_button_->setEnabled(!ffmpeg::RevealDirectory(last_outputs_).isEmpty());
-    open_media_button_->setEnabled(true);
+    open_media_button_->setEnabled(has_produced);
     open_media_button_->setToolTip(last_outputs_.has_sequence ? tr("打开第一帧（图片序列不能整组打开）")
-                                                              : tr("用本程序打开这个文件"));
+                                                              : tr("用本程序打开本次产出的文件"));
 }
 
 void FfmpegPanel::OnClearCommand() {
     command_edit_->clear();
     output_widget_->ClearOutput();
-    // 清空命令 = 换了话题，上一轮的产出清单不该继续挂在那儿
+    // 清空命令 = 换了话题，上一轮的产出清单与基线不该继续挂在那儿
     last_outputs_ = ffmpeg::FfmpegRunOutputs();
+    last_output_baseline_ = ffmpeg::RunOutputBaseline();
     if (result_actions_ != nullptr) {
         result_actions_->setVisible(false);
     }
@@ -948,15 +991,20 @@ void FfmpegPanel::OnRun() {
     // "已停止（正常收尾）"，其实一个字节都没写。所以必须在这里先问清楚。
     QStringList exec_arguments = parsed.arguments;
     bool overwrite_appended = false;
+    bool no_overwrite_guard_added = false;
     // 覆盖确认只对会写文件的工具成立；ffprobe / ffplay 没有"输出文件已存在"这回事。
     if (writes_files && !exec_arguments.contains(QStringLiteral("-y")) &&
         !exec_arguments.contains(QStringLiteral("-n"))) {
-        const QStringList existing = ffmpeg::ExistingOutputTargets(exec_arguments);
-        if (!existing.isEmpty()) {
+        const auto existing = ffmpeg::ExistingOutputTargets(exec_arguments);
+        if (!existing.empty()) {
+            QStringList lines;
+            for (const auto& conflict : existing) {
+                lines << (conflict.sequence ? tr("%1（图片序列）").arg(conflict.target) : conflict.target);
+            }
             const QString detail =
                 existing.size() == 1
-                    ? tr("输出文件已存在：\n%1").arg(existing.front())
-                    : tr("有 %1 个输出文件已存在：\n%2").arg(existing.size()).arg(existing.join(QLatin1Char('\n')));
+                    ? tr("输出文件已存在：\n%1").arg(lines.front())
+                    : tr("有 %1 个输出文件已存在：\n%2").arg(existing.size()).arg(lines.join(QLatin1Char('\n')));
             QMessageBox box(this);
             box.setWindowTitle(tr("输出文件已存在"));
             box.setIcon(QMessageBox::Warning);
@@ -964,8 +1012,10 @@ void FfmpegPanel::OnRun() {
             box.setInformativeText(tr("ffmpeg 默认不覆盖已存在的文件。继续运行会给这次执行加上 -y，"
                                       "命令输入框里的内容不会被改动。"));
             QPushButton* overwrite_btn = box.addButton(tr("覆盖"), QMessageBox::AcceptRole);
-            QPushButton* rename_btn =
-                existing.size() == 1 ? box.addButton(tr("换个文件名…"), QMessageBox::ActionRole) : nullptr;
+            // 图片序列是一族文件，改名对话框只能给一个文件名 —— 不提供"换个文件名"，
+            // 免得把模板改成单张图片后语义完全变了。
+            const bool can_rename = existing.size() == 1 && !existing.front().sequence;
+            QPushButton* rename_btn = can_rename ? box.addButton(tr("换个文件名…"), QMessageBox::ActionRole) : nullptr;
             box.addButton(QMessageBox::Cancel);
             box.exec();
 
@@ -973,13 +1023,16 @@ void FfmpegPanel::OnRun() {
                 exec_arguments.append(QStringLiteral("-y"));
                 overwrite_appended = true;
             } else if (rename_btn != nullptr && box.clickedButton() == rename_btn) {
-                const QString chosen = QFileDialog::getSaveFileName(this, tr("选择输出文件"), existing.front());
+                const QString& old_target = existing.front().target;
+                const QString chosen = QFileDialog::getSaveFileName(this, tr("选择输出文件"), old_target);
                 if (chosen.isEmpty()) {
                     return;
                 }
-                const int at = exec_arguments.indexOf(existing.front());
-                if (at < 0) {
-                    return; // 理论上不会发生：existing 就是从这份参数里挑出来的
+                // 按**参数下标**替换。拿路径文本去 indexOf 可能命中同值的选项参数
+                // （例如 `-metadata title out.mp4` 里的同名值），改错参数比不改更糟。
+                const int at = existing.front().index;
+                if (at < 0 || at >= exec_arguments.size()) {
+                    return;
                 }
                 exec_arguments[at] = chosen;
                 // 回填输入框，让"看到的命令"和"真正执行的命令"保持一致。用户在保存
@@ -995,6 +1048,12 @@ void FfmpegPanel::OnRun() {
             } else {
                 return; // 取消：什么都不做，命令保持原样
             }
+        } else if (!ffmpeg::AnalyzeCommandStructure(exec_arguments).complete) {
+            // 参数归属不明时连"哪个是输出"都确定不了，路径预检与覆盖检查都会整体跳过。
+            // 这里补一道 -n 兜底：万一真有同名文件，ffmpeg 会直接报错退出，
+            // 而不是停在 "Overwrite? [y/N]" 上等一个永远不会来的回答。
+            exec_arguments.append(QStringLiteral("-n"));
+            no_overwrite_guard_added = true;
         }
     }
 
@@ -1004,9 +1063,31 @@ void FfmpegPanel::OnRun() {
         return;
     }
 
+    // ---- 结构化进度 ----
+    //
+    // 从 stderr 的 `time=` 读进度会被日志打断、截取片段时分子分母还可能不是一回事。
+    // 给 ffmpeg 加 `-progress pipe:1 -nostats`，进度走 key=value 的稳定格式。
+    // 注意：注入只进 run_arguments（真正执行的参数），current_arguments_ 仍保持用户
+    // 写的命令 —— 工序图谱、输入探测、停止逻辑看的都是"用户命令"。
+    QStringList run_arguments = exec_arguments;
+    if (writes_files && !ffmpeg::IsInformationCommand(run_arguments)) {
+        if (!run_arguments.contains(QStringLiteral("-progress"))) {
+            run_arguments.prepend(QStringLiteral("pipe:1"));
+            run_arguments.prepend(QStringLiteral("-progress"));
+        }
+        if (!run_arguments.contains(QStringLiteral("-stats")) && !run_arguments.contains(QStringLiteral("-nostats"))) {
+            run_arguments.prepend(QStringLiteral("-nostats"));
+        }
+    }
+
     current_arguments_ = exec_arguments;
     current_tool_ = tool;
     progress_.Reset();
+    // 命令里写了 -t 时，输出时长是确定的：拿它当百分比分母，截取片段不再失真。
+    progress_.SetExpectedDurationMs(ffmpeg::ExpectedOutputDurationMs(run_arguments));
+    // 运行前的磁盘快照：跑完后用它区分"本次新建/更新"与"旧文件没变"。
+    last_output_baseline_ = ffmpeg::CaptureRunOutputBaseline(exec_arguments);
+    last_outputs_ = ffmpeg::FfmpegRunOutputs();
     output_widget_->PrepareForRun();
     // 排在 PrepareForRun 之后：它会清空图谱（新一轮不能留着上一轮的结果），
     // 先排队的话，万一探测比清空先回来，那张刚画好的"工序预览"就被抹掉了。
@@ -1015,16 +1096,25 @@ void FfmpegPanel::OnRun() {
         BeginMediaProbeForRun(program);
     }
     output_widget_->AppendLog(
-        QStringLiteral("$ %1").arg(ffmpeg::FfmpegProcessRunner::BuildDisplayCommand(program, exec_arguments)), false);
+        QStringLiteral("$ %1").arg(ffmpeg::FfmpegProcessRunner::BuildDisplayCommand(program, run_arguments)), false);
+    if (run_arguments != exec_arguments) {
+        output_widget_->AppendLog(
+            tr("(本次执行注入了结构化进度参数，命令输入框里的内容不变；日志里不再刷进度行，进度看上方进度条)"), false);
+    }
     if (overwrite_appended) {
         output_widget_->AppendLog(tr("(输出文件已存在：本次执行已自动加 -y 覆盖)"), false);
+    }
+    if (no_overwrite_guard_added) {
+        output_widget_->AppendLog(tr("(命令里有参数归属不明，无法确认输出是否已存在：本次执行已加 -n，"
+                                     "遇到同名文件会直接报错而不是卡在覆盖提问上)"),
+                                  false);
     }
     if (program != tool_info_.path) {
         output_widget_->AppendLog(tr("(命令里写了完整路径: 本次用它执行；本页设置的 %1 已被忽略)").arg(tool_info_.path),
                                   false);
     }
     SetRunUiState(true);
-    const bool started = runner_->Start(program, exec_arguments);
+    const bool started = runner_->Start(program, run_arguments);
     if (!started) {
         SetRunUiState(false);
     } else {
@@ -1090,11 +1180,16 @@ bool FfmpegPanel::ConfirmShutdown() {
 }
 
 void FfmpegPanel::OnRunOutput(const QString& text, bool is_error) {
-    // 进度就从这条流里读：ffmpeg 的 `Duration:` 和 `time=` 都在 stderr，不用另起探测。
+    // 进度同时吃两路：stdout 的 `-progress` 结构化行，以及 stderr 的旧式 Duration 头。
+    // 结构化行只用来更新进度，不写进日志区 —— 否则一秒几十行会把日志刷满。
+    // （旧式进度行一行里有多个 '='，不会被 IsProgressReportLine 误判，仍会照常进日志。）
+    const bool progress_report = ffmpeg::IsProgressReportLine(text);
     if (progress_.Feed(text)) {
         output_widget_->ShowProgress(progress_.Snapshot());
     }
-    output_widget_->AppendLog(text, is_error);
+    if (!progress_report) {
+        output_widget_->AppendLog(text, is_error);
+    }
 }
 
 void FfmpegPanel::OnRunFinished(const ffmpeg::FfmpegRunResult& result) {
@@ -1103,10 +1198,16 @@ void FfmpegPanel::OnRunFinished(const ffmpeg::FfmpegRunResult& result) {
     // 组件另经 StatusMessage 把终态文案发回页面统一展示。
     output_widget_->ShowRunResult(result);
 
-    // 「产出」用磁盘实测，而不是"命令里写了什么就报什么" —— 覆盖被拒、失败早退
-    // 都会让命令里的输出名根本没有落到盘上。
-    last_run_finished_ = result.status == ffmpeg::FfmpegRunStatus::Finished;
-    last_outputs_ = ffmpeg::CollectRunOutputs(current_arguments_);
+    // 「产出」用磁盘实测 + 运行前快照，而不是"命令里写了什么就报什么" ——
+    // 覆盖被拒、失败早退都会让命令里的输出名根本没有落到盘上；而一个本来就存在
+    // 的旧文件也不该被当成这次生成的东西。
+    //
+    // 停止也分两种：写 q 正常收尾（stopped_cleanly，文件可信）仍算产出；
+    // 只有没来得及收尾的残留才标成"已停止，可能不完整"。
+    const bool stopped_cleanly = result.stopped_cleanly();
+    last_run_finished_ = result.status == ffmpeg::FfmpegRunStatus::Finished || stopped_cleanly;
+    last_outputs_ = ffmpeg::CollectRunOutputs(current_arguments_, last_output_baseline_,
+                                              result.status == ffmpeg::FfmpegRunStatus::Stopped && !stopped_cleanly);
     RefreshResultActions();
     // 产出逐个探一遍：图谱的"实测"一列只能这么来
     QueueOutputMediaProbes();
@@ -1186,6 +1287,12 @@ void FfmpegPanel::QueueOutputMediaProbes() {
 
     // 与命令里的输出**同序**占位：BuildChangeGraphs 按下标取，缺一个就整列错位。
     output_probes_.assign(static_cast<size_t>(targets.size()), ffmpeg::MediaProbeSnapshot{});
+    // 只探**本次真正产出**的文件。旧文件（未变化）如果也拿去实测，图谱会把
+    // 上一次的内容当成这次的结果 —— 正是要避免的那种误导。
+    QSet<QString> produced;
+    for (const QString& path : last_outputs_.files) {
+        produced.insert(QFileInfo(path).absoluteFilePath());
+    }
     for (int i = 0; i < targets.size(); ++i) {
         const QString target = targets.at(i);
         ffmpeg::MediaProbeSnapshot& slot = output_probes_.at(static_cast<size_t>(i));
@@ -1198,8 +1305,10 @@ void FfmpegPanel::QueueOutputMediaProbes() {
             slot.error = tr("输出不是本地文件（URL / 管道），没有可探测的成品");
             continue;
         }
-        if (!QFileInfo::exists(target)) {
-            slot.error = tr("命令声明了这个输出，但磁盘上没有产出");
+        if (!produced.contains(QFileInfo(target).absoluteFilePath())) {
+            slot.error = last_outputs_.unchanged.contains(target)
+                             ? tr("输出文件已存在但本次没有更新（旧文件，未参与对比）")
+                             : tr("命令声明了这个输出，但本次没有产出");
             continue;
         }
         media_probe_jobs_.push_back({target, false, i});
