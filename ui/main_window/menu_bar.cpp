@@ -1,6 +1,7 @@
 #include "ui/main_window/menu_bar.h"
 
 #include <QActionGroup>
+#include <QCoreApplication>
 #include <QKeySequence>
 #include <QMenu>
 #include <QMessageBox>
@@ -49,7 +50,9 @@ MenuBarActions BuildMenuBar(QMenuBar* bar, const MenuBarDeps& deps) {
     help_menu->addAction(QObject::tr("支持的格式与编解码器..."), Guard(deps.show_format_support));
     help_menu->addSeparator();
     help_menu->addAction(QObject::tr("关于"), []() {
-        QMessageBox::about(nullptr, QObject::tr("关于"), QObject::tr("VideoEye 2.0\n现代化的视频流分析软件"));
+        QMessageBox::about(
+            nullptr, QObject::tr("关于"),
+            QObject::tr("VideoEye %1\n现代化的视频流分析软件").arg(QCoreApplication::applicationVersion()));
     });
 
     // 播放设置菜单 (位于 "文件" 与 "帮助" 之间)

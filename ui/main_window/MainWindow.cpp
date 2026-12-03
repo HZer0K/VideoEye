@@ -32,6 +32,7 @@
 #include <QApplication>
 #include <QButtonGroup>
 #include <QCloseEvent>
+#include <QCoreApplication>
 #include <QDebug>
 #include <QFileDialog>
 #include <QGroupBox>
@@ -144,11 +145,14 @@ MainWindow::MainWindow(QWidget* parent)
     player_panel_->RestoreVisibility();
     UpdateMinimumWindowSize();
 
-    setWindowTitle(tr("VideoEye 2.0 - 视频流分析软件"));
+    // 版本号只留一处来源：QCoreApplication::applicationVersion()（main.cpp 设置）。
+    // 以前标题与「关于」写死 2.0，版本升到 2.2.0 后两处就漂了。
+    setWindowTitle(tr("VideoEye %1 - 视频流分析软件").arg(QCoreApplication::applicationVersion()));
     // 初始尺寸同样考虑小屏: 1366x768 的笔记本放不下 1200x800
     const QScreen* primary = QGuiApplication::primaryScreen();
     const QRect available = primary ? primary->availableGeometry() : QRect(0, 0, 1200, 800);
-    resize(qMin(1200, available.width()), qMin(800, available.height()));
+    // 也不能小于当前算出的最小尺寸，否则首屏右侧的应用栏按钮会被挤出窗口。
+    resize(QSize(qMin(1200, available.width()), qMin(800, available.height())).expandedTo(minimumSize()));
 }
 
 MainWindow::~MainWindow() {
@@ -299,6 +303,20 @@ void MainWindow::SetupSidebar() {
     // PopulateSidebarItems() 依据 content_stack_ 的真实页面生成，避免增减分析页
     // 后 sidebar 行号与 stack 下标静默错位（曾导致「码率与 GOP」显示成「诊断与报告」）。
     connect(sidebar_, &QListWidget::currentRowChanged, this, &MainWindow::OnSidebarChanged);
+    // 只改选择、不改 currentRow 的路径也要能换页：读屏软件与 UI Automation 的
+    // SelectionItemPattern.Select 只改选择集，不点鼠标。以前只接 currentRowChanged，
+    // 结果是侧栏高亮动了、内容区不动（实机用辅助功能选中「文件结构」复现）。
+    // 这里把选择同步回 currentRow，换页仍由 OnSidebarChanged 这一个入口完成。
+    connect(sidebar_, &QListWidget::itemSelectionChanged, this, [this]() {
+        if (!sidebar_)
+            return;
+        const QList<QListWidgetItem*> selected = sidebar_->selectedItems();
+        if (selected.isEmpty())
+            return;
+        const int row = sidebar_->row(selected.first());
+        if (row >= 0 && row != sidebar_->currentRow())
+            sidebar_->setCurrentRow(row);
+    });
 }
 
 void MainWindow::PopulateSidebarItems() {

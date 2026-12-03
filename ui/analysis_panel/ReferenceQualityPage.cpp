@@ -131,15 +131,28 @@ void ReferenceQualityPage::SetupUi() {
                                     &ReferenceQualityPage::PickDistorted));
 
     // ---- 参数 ----
+    // 五个参数分两行：挤在一行时这一行的最小宽度超过应用最小视口，会把页面
+    // 撑出横向滚动，页头的「开始分析 / 导出」一起被推出可视区。
     {
         QWidget* row = new QWidget(this);
-        QHBoxLayout* rl = new QHBoxLayout(row);
-        rl->setContentsMargins(0, 0, 0, 0);
+        QVBoxLayout* rows = new QVBoxLayout(row);
+        rows->setContentsMargins(0, 0, 0, 0);
+        rows->setSpacing(4);
 
-        auto add_field = [row, rl](const QString& caption, QWidget* field) {
-            rl->addWidget(new QLabel(caption, row));
-            rl->addWidget(field);
+        auto make_line = [row, rows]() {
+            QWidget* line = new QWidget(row);
+            QHBoxLayout* line_layout = new QHBoxLayout(line);
+            line_layout->setContentsMargins(0, 0, 0, 0);
+            line_layout->setSpacing(6);
+            rows->addWidget(line);
+            return line_layout;
         };
+        auto add_field = [](QHBoxLayout* line, const QString& caption, QWidget* field) {
+            line->addWidget(new QLabel(caption, line->parentWidget()));
+            line->addWidget(field);
+        };
+
+        QHBoxLayout* first = make_line();
 
         fps_spin_ = new QDoubleSpinBox(row);
         fps_spin_->setRange(0.1, 30.0);
@@ -149,7 +162,7 @@ void ReferenceQualityPage::SetupUi() {
         fps_spin_->setSuffix(tr(" fps"));
         fps_spin_->setToolTip(tr("参考视频每秒取几帧来比。越高越细，但耗时与结果行数成正比；"
                                  "高于源帧率时退化为逐帧。"));
-        add_field(tr("采样帧率"), fps_spin_);
+        add_field(first, tr("采样帧率"), fps_spin_);
 
         offset_spin_ = new QDoubleSpinBox(row);
         offset_spin_->setRange(-60.0, 60.0);
@@ -159,7 +172,7 @@ void ReferenceQualityPage::SetupUi() {
         offset_spin_->setSuffix(tr(" s"));
         offset_spin_->setToolTip(tr("待测视频相对参考视频的整体时间偏移：>0 表示待测内容出现得更晚"
                                     "（例如片头多了几帧黑场）。"));
-        add_field(tr("时间偏移"), offset_spin_);
+        add_field(first, tr("时间偏移"), offset_spin_);
 
         tolerance_spin_ = new QDoubleSpinBox(row);
         tolerance_spin_->setRange(0.0, 1.0);
@@ -169,7 +182,10 @@ void ReferenceQualityPage::SetupUi() {
         tolerance_spin_->setSuffix(tr(" s"));
         tolerance_spin_->setToolTip(tr("单帧对齐容差：容差内找不到待测帧就记「跳过」，绝不拿别处画面凑数。"
                                        "默认 0.042s 约等于 24fps 一帧。"));
-        add_field(tr("对齐容差"), tolerance_spin_);
+        add_field(first, tr("对齐容差"), tolerance_spin_);
+        first->addStretch();
+
+        QHBoxLayout* second = make_line();
 
         sample_width_spin_ = new QSpinBox(row);
         sample_width_spin_->setRange(32, 1920);
@@ -177,7 +193,7 @@ void ReferenceQualityPage::SetupUi() {
         sample_width_spin_->setValue(320);
         sample_width_spin_->setToolTip(tr("整帧缩放到这个宽度后再算指标（两侧相同）。"
                                           "改小更快，改大更接近原始清晰度差异。"));
-        add_field(tr("采样宽度"), sample_width_spin_);
+        add_field(second, tr("采样宽度"), sample_width_spin_);
 
         max_frames_spin_ = new QSpinBox(row);
         max_frames_spin_->setRange(0, 100000);
@@ -185,9 +201,9 @@ void ReferenceQualityPage::SetupUi() {
         max_frames_spin_->setValue(0);
         max_frames_spin_->setSpecialValueText(tr("不限"));
         max_frames_spin_->setToolTip(tr("最多比较多少帧，0 = 不限。长素材先用一个上限试跑很划算。"));
-        add_field(tr("最大帧数"), max_frames_spin_);
+        add_field(second, tr("最大帧数"), max_frames_spin_);
+        second->addStretch();
 
-        rl->addStretch();
         layout->addWidget(row);
     }
 

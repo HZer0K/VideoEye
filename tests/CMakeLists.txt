@@ -2895,6 +2895,37 @@ set_tests_properties(AnalysisPageLayoutTests PROPERTIES
     ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
 
 # =================================================
+# 测试: UI 缩放 / 放大压测 (真实主窗口)
+#
+# 与上面的单页布局用例分工：那个只建页面、固定两个尺寸；这里把真实 MainWindow
+# 接起来，按用户动作压它 —— 低于最小尺寸 / 1366x768 / 4K / 最大化之间反复 resize，
+# 每页每个 tab 都重新量几何与页头可达性；再用真实鼠标事件点侧栏行、页签、页头开关
+# 与布局段按钮；最后把播放画面放大后反复改视口尺寸，验证不露底、1:1 仍成立。
+#
+# 判据复用 tests/support/WidgetLayoutScan.h（与分析页 / 报告页同一份），
+# 不打开媒体（否则会变成 IO 集成用例），只喂一份容器结构 fixture。
+# =================================================
+videoeye_add_test(test_ui_resize_stress unit/test_ui_resize_stress.cpp)
+target_link_libraries(test_ui_resize_stress PRIVATE
+    VideoEyeUi
+    VideoEyeQtAdapters
+    VideoEyeReportingPanel
+    VideoEyePlayback
+    VideoEyeExporter
+    VideoEyeReporting
+    VideoEyeQc
+    VideoEyeFfmpegTools
+    VideoEyeAnalysis
+    VideoEyeMedia
+    VideoEyeDomain
+    VideoEyeInfrastructure
+    Qt6::Widgets Qt6::Gui Qt6::Core)
+add_test(NAME UiResizeStressTests COMMAND test_ui_resize_stress)
+set_tests_properties(UiResizeStressTests PROPERTIES
+    ENVIRONMENT "QT_QPA_PLATFORM=offscreen"
+    TIMEOUT 300)
+
+# =================================================
 # 测试: 侧栏导航的 Qt 侧机制 (ui/main_window/sidebar_navigation.{h,cpp})
 #
 # 这块原先住在 MainWindow.cpp 顶部的匿名命名空间里。它守的是三条「错了就是静默

@@ -1026,11 +1026,24 @@ void FileStructureMapPage::SetupUi() {
 
     // 第二行工具条：这里不能出现第二个「启用分析」/「开始分析」，也不能出现第二个
     // QCheckBox（页头测试按控件形态数入口）。所以全部用下拉框 / 输入框 / 工具按钮。
+    // 两行工具条：第一行是视图口径（视图 / 布局 / 层级 / 搜索），第二行是搜索命中
+    // 与缩放、定位操作。以前挤在一行，最窄时整条工具条比应用最小视口还宽，页头的
+    // 「启用分析 / 导出」被一起推出可视区（实机 1394x752 复现）。拆成两行后每行都
+    // 能放进最小视口，页头也就不再需要横向滚动。
     QWidget* toolbar = new QWidget(this);
     toolbar->setObjectName(QStringLiteral("StructureMapToolbar"));
-    QHBoxLayout* tools = new QHBoxLayout(toolbar);
-    tools->setContentsMargins(2, 0, 2, 0);
-    tools->setSpacing(4);
+    QVBoxLayout* tool_rows = new QVBoxLayout(toolbar);
+    tool_rows->setContentsMargins(2, 0, 2, 0);
+    tool_rows->setSpacing(4);
+    auto make_tool_row = [toolbar, tool_rows]() {
+        QWidget* line = new QWidget(toolbar);
+        QHBoxLayout* row = new QHBoxLayout(line);
+        row->setContentsMargins(0, 0, 0, 0);
+        row->setSpacing(4);
+        tool_rows->addWidget(line);
+        return row;
+    };
+    QHBoxLayout* tools = make_tool_row();
 
     view_combo_ = new QComboBox(toolbar);
     view_combo_->setObjectName(QStringLiteral("StructureMapViewKind"));
@@ -1068,11 +1081,15 @@ void FileStructureMapPage::SetupUi() {
     search_edit_->setMinimumWidth(150);
     connect(search_edit_, &QLineEdit::textChanged, this, [this](const QString& text) { SetSearchQuery(text); });
     tools->addWidget(search_edit_);
+    tools->addStretch();
+
+    // 第二行：搜索命中与缩放 / 定位操作
+    QHBoxLayout* tools_actions = make_tool_row();
 
     hit_label_ = new QLabel(tr("输入关键字搜索节点"), toolbar);
     hit_label_->setObjectName(QStringLiteral("StructureMapHitCount"));
     hit_label_->setMinimumWidth(90);
-    tools->addWidget(hit_label_);
+    tools_actions->addWidget(hit_label_);
 
     // 同名节点（stsd / 多个 moof / 大量重复表项）只靠"上一个 / 下一个"很难定位，
     // 命中列表把路径和字节区间直接摊开，供用户按名字挑。
@@ -1094,7 +1111,7 @@ void FileStructureMapPage::SetupUi() {
         FocusNode(hits_[row]);
         UpdateHitLabel();
     });
-    tools->addWidget(hits_combo_);
+    tools_actions->addWidget(hits_combo_);
 
     auto add_tool = [&](const QString& text, const QString& tip, const std::function<void()>& action) {
         QToolButton* button = new QToolButton(toolbar);
@@ -1102,7 +1119,7 @@ void FileStructureMapPage::SetupUi() {
         button->setToolTip(tip);
         button->setAutoRaise(true);
         connect(button, &QToolButton::clicked, this, action);
-        tools->addWidget(button);
+        tools_actions->addWidget(button);
         return button;
     };
     add_tool(QStringLiteral("◀"), tr("上一个命中"), [this]() {
@@ -1132,7 +1149,7 @@ void FileStructureMapPage::SetupUi() {
     add_tool(tr("定位结构树"), tr("切到「文件结构」页并选中同名节点（双击节点同效）"),
              [this]() { RequestJumpToTree(); });
     add_tool(tr("适应窗口"), tr("复位缩放、平移与垂直滚动"), [this]() { ResetView(); });
-    tools->addStretch();
+    tools_actions->addStretch();
     layout->addWidget(toolbar);
 
     QWidget* content = new QWidget(this);

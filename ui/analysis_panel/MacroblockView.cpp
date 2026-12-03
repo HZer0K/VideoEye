@@ -108,6 +108,10 @@ void MacroblockView::SetupUi() {
     // 工具栏
     QHBoxLayout* toolbar = new QHBoxLayout();
     summary_label_ = new QLabel(this);
+    // 汇总是一行很长的「分析帧 / 块总数 / 去重块 / ...」。不换行时它的
+    // minimumSizeHint 就是整行文本宽度，会把页面最小值撑到比应用最小视口
+    // 还宽，页头的「启用分析 / 导出」随之被推出可视区。允许按分隔空格换行。
+    summary_label_->setWordWrap(true);
     toolbar->addWidget(summary_label_, 1);
     layout->addLayout(toolbar);
 
