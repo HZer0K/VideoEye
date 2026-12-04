@@ -509,7 +509,14 @@ bool AudioBitstreamParser::ParseAc3(const uint8_t* data, size_t size, bool force
         if (!br.Read(5, value))
             return false;
         out.bsid = static_cast<int>(value);
-        if (!br.Read(5, value))
+        // bsmod 是 **3 位**（ATSC A/52-2018 §5.4.2.2 "bsmod: Bit Stream Mode, 3 Bits"），
+        // 只有 8 个服务类型（0=CM / 1=ME / 2=VI / 3=HI / 4=D / 5=C / 6=E / 7=VO）。
+        // 这里曾经按 5 位读，导致 acmod 及其后所有字段整体偏 2 位：位流里的 3/2+ LFE
+        // （acmod=7）被读成 2/1（acmod=4）、2/0 立体声被读成 1/0 单声道，于是
+        // "容器 6 声道 / 位流 4 声道""容器 2 / 位流 1" 这类假不一致稳定出现。
+        // 之所以长期没暴露：fscod / frmsizecod / bsid 都在 bsmod 之前，帧长和采样率
+        // 仍然正确（帧边界对得上），错的只有声道、lfeon 和 dialnorm。
+        if (!br.Read(3, value))
             return false;
         out.bsmod = static_cast<int>(value);
         if (!br.Read(3, value))

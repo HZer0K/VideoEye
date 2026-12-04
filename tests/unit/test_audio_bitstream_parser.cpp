@@ -190,7 +190,7 @@ TEST(AudioBitstreamParserTest, Ac3BsiFields) {
     w.Put(0, 2);       // fscod = 0 -> 48 kHz
     w.Put(10, 6);      // frmsizecod = 10 -> 80 kbps / 320 字节
     w.Put(8, 5);       // bsid
-    w.Put(0, 5);       // bsmod
+    w.Put(0, 3);       // bsmod（3 位，A/52 §5.4.2.2）
     w.Put(7, 3);       // acmod = 3/2
     w.Put(0, 2);       // cmixlev（acmod&1 != 0）
     w.Put(0, 2);       // surmixlev（acmod&4 != 0）
@@ -222,7 +222,7 @@ TEST(AudioBitstreamParserTest, Ac3SkipsMixLevelsAccordingToAcmod) {
     w.Put(0, 2);  // fscod 48 kHz
     w.Put(20, 6); // frmsizecod 20 -> 192 kbps
     w.Put(8, 5);  // bsid
-    w.Put(0, 5);  // bsmod
+    w.Put(0, 3);  // bsmod（3 位，A/52 §5.4.2.2）
     w.Put(2, 3);  // acmod = 2
     w.Put(0, 2);  // dsurmod（acmod==2 才有；surmixlev 不出现，位序错一位 dialnorm 就废了）
     w.Put(0, 1);  // lfeon
@@ -236,6 +236,45 @@ TEST(AudioBitstreamParserTest, Ac3SkipsMixLevelsAccordingToAcmod) {
     EXPECT_EQ(header.channels, 2);
     EXPECT_EQ(header.dialnorm_dbfs, -31);
     EXPECT_EQ(header.bit_rate_kbps, 192);
+}
+
+// 真实码流的固定向量 —— 用来打破「测试和解析器共用同一个错误假设」。
+//
+// 背景：bsmod 是 3 位（A/52 §5.4.2.2），曾经被按 5 位读，acmod 起整体偏 2 位。
+// 上面的用例都是 BitWriter 手工拼的，拼的时候也写了 5 位，所以两边一起错、测试一直绿。
+// 直到拿真实素材比对 ffprobe 才暴露：两条 AC-3 都被少数了 2 个声道。
+//
+// 下面两段字节直接从文件里抠出来（首帧前 12 字节），期望值以 ATSC A/52 位布局为准，
+// 并与 ffprobe 的 channels 一致。改这两条断言等于改「外部事实」，必须先确认规范。
+TEST(AudioBitstreamParserTest, Ac3RealStreamVectorsMatchSpec) {
+    // dvd.mpeg 主音轨（448 kbps 5.1，ffprobe: channels=6, 5.1(side)）
+    // 位 45..47 = 000 → bsmod=0(CM)；位 48..50 = 111 → acmod=7(3/2)；
+    // cmixlev/surmixlev 各 2 位 0，位 55 = 1 → lfeon；dialnorm 27。
+    const uint8_t five_one[] = {0x0b, 0x77, 0xcc, 0xfe, 0x1e, 0x40, 0xe1, 0xdc, 0x3c, 0xc0, 0x3f, 0x1f};
+    Ac3Header a;
+    ASSERT_TRUE(AudioBitstreamParser::ParseAc3(five_one, sizeof(five_one), false, a));
+    EXPECT_EQ(a.bsid, 8);
+    EXPECT_EQ(a.bsmod, 0);
+    EXPECT_EQ(a.acmod, 7);
+    EXPECT_TRUE(a.lfeon);
+    EXPECT_EQ(a.channels, 6);
+    EXPECT_EQ(a.sample_rate, 48000);
+    EXPECT_EQ(a.frame_size_bytes, 1792);
+    EXPECT_EQ(a.bit_rate_kbps, 448);
+
+    // fate-suite monsters_inc_2.0_192_small.ac3（ffprobe: channels=2, stereo）
+    // 位 48..50 = 010 → acmod=2(2/0)；dsurmod 位 51..52；位 53 = 0 → 无 LFE。
+    // 按旧的 5 位读法这里会得到 acmod=1（单声道），即"容器 2 / 位流 1"的假不一致。
+    const uint8_t stereo[] = {0x0b, 0x77, 0xaa, 0x05, 0x14, 0x40, 0x4b, 0x71, 0x07, 0x2e, 0x0e, 0x41};
+    Ac3Header b;
+    ASSERT_TRUE(AudioBitstreamParser::ParseAc3(stereo, sizeof(stereo), false, b));
+    EXPECT_EQ(b.bsid, 8);
+    EXPECT_EQ(b.bsmod, 0);
+    EXPECT_EQ(b.acmod, 2);
+    EXPECT_FALSE(b.lfeon);
+    EXPECT_EQ(b.channels, 2);
+    EXPECT_EQ(b.frame_size_bytes, 768);
+    EXPECT_EQ(b.bit_rate_kbps, 192);
 }
 
 TEST(AudioBitstreamParserTest, Eac3IndependentSubstream) {
