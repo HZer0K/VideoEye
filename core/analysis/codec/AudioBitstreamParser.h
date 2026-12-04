@@ -23,6 +23,8 @@
 #include <cstdint>
 #include <string>
 
+#include "core/domain/model/AudioBitstreamInfo.h"
+
 namespace videoeye {
 
 // ADTS 头（7 字节；protection_absent == 0 时多 2 字节 CRC，共 9 字节）
@@ -296,5 +298,26 @@ public:
     static int AacChannelsFromConfig(int channel_configuration);
     static int Ac3FrameSizeBytes(int fscod, int frmsizecod);
 };
+
+// ---- 位流头 vs 容器声明的归因 ----
+// HE-AAC 用两种方式表达扩展：SBR 把核心采样率翻倍输出、PS 用单声道核心合成双声道。
+// 容器声明的是**解码输出**参数，位流头写的是**核心**参数，所以这两种"对不上"是正常
+// 形态而不是缺陷。语料实测：150 个合法样本里 30 条 container_mismatch 有 26 条属于
+// 这两类（44100/22050、32000/16000、48000/24000、2 声道 vs 1 声道），按缺陷报等于
+// 把 HE-AAC 整类判成坏文件。
+//
+// 另一点：位流恰为容器的一半，也可能是容器真写错了 —— 二者无法区分，所以调用方
+// 应把这类归因记进 note 而不是静默丢弃。
+enum class AudioHeaderMismatch {
+    Consistent,       // 一致，不报
+    HeAacSbrCoreRate, // 位流采样率恰为容器的一半 → 按 SBR 隐式信令处理
+    HeAacPsMonoCore,  // 位流单声道、容器 2 声道 → 按 PS 参数立体声处理
+    RealMismatch,     // 真的不一致，按缺陷报
+};
+
+AudioHeaderMismatch ClassifySampleRateMismatch(model::AudioBitstreamCodec codec, int container_rate,
+                                               int bitstream_rate);
+AudioHeaderMismatch ClassifyChannelMismatch(model::AudioBitstreamCodec codec, int container_channels,
+                                            int bitstream_channels);
 
 } // namespace videoeye

@@ -4,6 +4,7 @@
 #include <cmath>
 
 #include "core/analysis/detail/AnalysisStreamSelection.h"
+#include "core/analysis/orchestration/detail/AnalysisInputSession.h"
 #include "infrastructure/logging/ScopedTimer.h"
 
 extern "C" {
@@ -95,6 +96,12 @@ ScanOutcome PacketScanLoop::Run(AnalysisPipeline& pipeline, ScanBuckets& buckets
         const bool is_video = IsAnalysisVideoStream(st);
         const bool has_pts = (pkt_->pts != AV_NOPTS_VALUE);
         const double ts = has_pts ? static_cast<double>(pkt_->pts) * tb : -1.0;
+
+        // MPEG-PS / TS 允许 demuxer 在扫描中途新增 AVStream（读到新的 program 或
+        // stream id）。流摘要只在打开阶段建过一次，不同步就会用越界的 stream_index
+        // 索引 result.streams —— dothack2.mpg 实测 heap-buffer-overflow。
+        // 必须在 OnPacket 之前同步：下游分析器也按 stream_index 取摘要。
+        SyncStreamDigests(fmt_, result_);
 
         // 维度分发：时间轴 / 字幕 / 时码 / 辅助 / 音频 / 关键帧与 GOP / 色彩与 HDR
         pipeline.OnPacket(fmt_, pkt_, result_, packet_index);

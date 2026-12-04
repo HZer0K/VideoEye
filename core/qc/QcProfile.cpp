@@ -43,6 +43,22 @@ QcRuleOverride MakeDisabled(const char* id) {
     return item;
 }
 
+// 只提示不计分：判据取决于分发用途时用（响度目标、是否需要音轨）。
+QcRuleOverride MakeAdvisory(const char* id) {
+    QcRuleOverride item;
+    item.id = id;
+    item.has_advisory = true;
+    item.advisory = true;
+    return item;
+}
+
+QcRuleOverride MakeAdvisorySeverity(const char* id, model::IssueSeverity severity) {
+    QcRuleOverride item = MakeAdvisory(id);
+    item.has_severity = true;
+    item.severity = severity;
+    return item;
+}
+
 } // namespace
 
 const char* ToString(QcAnalysisDepth depth) {
@@ -114,13 +130,27 @@ bool QcProfile::IsBuiltin() const {
 std::vector<QcProfile> BuiltinQcProfiles() {
     std::vector<QcProfile> profiles;
 
-    // ---- 通用：默认规则集原样使用 ----
+    // ---- 通用：默认规则集 + 把"取决于用途"的判据降为提示 ----
     {
         QcProfile profile;
         profile.id = "general";
         profile.name = "通用";
-        profile.description = "按默认规则集全量检查，不做任何阈值偏移。适合拿到一份来历不明的文件先过一遍。";
+        profile.description = "按默认规则集全量检查。响度目标、真峰值上限、是否需要音轨这三项取决于分发用途"
+                              "（广播 -23 LUFS / 短视频 -14 LUFS / 手机拍摄 -16 LUFS 都算合格），通用模板只提示不扣分；"
+                              "要按交付口径判定请选对应模板。";
         profile.depth = QcAnalysisDepth::Standard;
+        // 语料实测（150 个合法样本）：响度目标命中 58 + 47 条、中位数 -16.4 LUFS，比广播
+        // 口径 -23 高 6.6 dB；真峰值 24 条，中位 +0.48 dBTP。把这些当扣分项会把正常消费级
+        // 素材整批判成"不通过"，而这些数值本身没有任何通用正确答案可言。
+        profile.overrides = {
+            MakeAdvisory("audio.loudness.target_high"),
+            MakeAdvisory("audio.loudness.target_low"),
+            MakeAdvisory("audio.true_peak"),
+            // 纯音频（播客/音乐）不需要视频轨，纯视频（屏幕录制/监控/Bink）不需要音轨，
+            // 两者都谈不上缺陷，只提示。
+            MakeAdvisory("container.missing_audio"),
+            MakeAdvisory("container.missing_video"),
+        };
         profiles.push_back(std::move(profile));
     }
 
@@ -257,6 +287,9 @@ std::string SerializeQcProfile(const QcProfile& profile, bool pretty) {
         if (item.has_severity) {
             entry.Set("severity", videoeye::JsonValue(ToStableString(item.severity)));
         }
+        if (item.has_advisory) {
+            entry.Set("advisory", videoeye::JsonValue(item.advisory));
+        }
         rules.Set(item.id, entry);
     }
     root.Set("rules", rules);
@@ -323,6 +356,10 @@ bool ParseQcProfileJson(const std::string& json, QcProfile& out, std::string& er
                 }
                 item.has_severity = true;
             }
+            if (const videoeye::JsonValue* advisory = entry.Find("advisory")) {
+                item.has_advisory = advisory->IsBool();
+                item.advisory = advisory->BoolValueOr(true);
+            }
             profile.overrides.push_back(item);
         }
     }
@@ -371,6 +408,8 @@ void ApplyProfileOverrides(const QcProfile& profile, std::vector<model::QcRule>&
             rule->threshold = item.threshold;
         if (item.has_severity)
             rule->severity = item.severity;
+        if (item.has_advisory)
+            rule->advisory = item.advisory;
     }
 }
 

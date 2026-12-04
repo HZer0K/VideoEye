@@ -5,6 +5,8 @@
 #include <cstring>
 #include <string>
 
+#include "core/analysis/codec/AudioBitstreamParser.h"
+
 extern "C" {
 #include <libavcodec/avcodec.h>
 #include <libavformat/avformat.h>
@@ -848,7 +850,20 @@ const model::AudioBitstreamResult& AudioBitstreamAnalyzer::Finish() {
         }
 
         // ---- 位流声明 vs 容器声明 ----
-        if (info.container_sample_rate > 0 && info.sample_rate > 0 && info.container_sample_rate != info.sample_rate) {
+        // HE-AAC 的 ADTS / LATM 头写的是**核心**采样率，SBR 在解码时翻倍；容器写的是
+        // 最终输出采样率。所以"位流恰为容器的一半"是 HE-AAC 的正常形态，不是参数对不上。
+        // 语料实测：150 个合法样本里 30 条 container_mismatch 有 26 条是 SBR/PS 这类
+        // 误报（44100/22050、32000/16000、48000/24000、2 声道 vs 1 声道）。归因逻辑在
+        // AudioBitstreamParser 里，便于单测直接钉住。
+        const model::AudioBitstreamCodec codec = info.codec;
+        const AudioHeaderMismatch rate_verdict =
+            ClassifySampleRateMismatch(codec, info.container_sample_rate, info.sample_rate);
+        if (rate_verdict == AudioHeaderMismatch::HeAacSbrCoreRate) {
+            // 无法反证"容器写错了一半采样率"，所以不静默吞掉，留一条 note 说明取舍。
+            info.note = (info.note.empty() ? "" : info.note + "；") + "位流采样率 " + std::to_string(info.sample_rate) +
+                        " Hz 恰为容器声明的 " + std::to_string(info.container_sample_rate) +
+                        " Hz 的一半，按 HE-AAC(SBR) 隐式信令处理，未计入不一致";
+        } else if (rate_verdict == AudioHeaderMismatch::RealMismatch) {
             info.container_mismatch = true;
             ++info.container_mismatch_fields;
             AddInconsistency(state, "容器声明采样率 " + std::to_string(info.container_sample_rate) + " Hz，位流头是 " +
@@ -859,16 +874,21 @@ const model::AudioBitstreamResult& AudioBitstreamAnalyzer::Finish() {
             // 所以这里不再需要为 "aac_pce" 开口子：一旦 PCE 解析成功，
             // 位流声道数就是一手证据，容器对不上就必须报。
             const bool eac3_unresolved_dependent =
-                (info.codec == model::AudioBitstreamCodec::Eac3 && info.dependent_substream_count == 0 &&
+                (codec == model::AudioBitstreamCodec::Eac3 && info.dependent_substream_count == 0 &&
                  info.container_channels > info.channels);
-            if (!eac3_unresolved_dependent) {
+            const AudioHeaderMismatch channel_verdict =
+                ClassifyChannelMismatch(codec, info.container_channels, info.channels);
+            if (eac3_unresolved_dependent) {
+                info.note = (info.note.empty() ? "" : info.note + "；") +
+                            "E-AC-3 容器声道数高于核心子流，可能有未解析到的从属子流";
+            } else if (channel_verdict == AudioHeaderMismatch::HeAacPsMonoCore) {
+                info.note = (info.note.empty() ? "" : info.note + "；") +
+                            "位流头是单声道核心而容器声明 2 声道，按 HE-AAC v2(PS 参数立体声)处理，未计入不一致";
+            } else if (channel_verdict == AudioHeaderMismatch::RealMismatch) {
                 info.container_mismatch = true;
                 ++info.container_mismatch_fields;
                 AddInconsistency(state, "容器声明 " + std::to_string(info.container_channels) + " 声道，位流头是 " +
                                             std::to_string(info.channels) + " 声道");
-            } else {
-                info.note = (info.note.empty() ? "" : info.note + "；") +
-                            "E-AC-3 容器声道数高于核心子流，可能有未解析到的从属子流";
             }
         }
         // ---- MP3：头部声明的帧数/字节数 vs 实测 ----

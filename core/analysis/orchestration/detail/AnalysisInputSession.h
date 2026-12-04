@@ -101,4 +101,11 @@ private:
     ffmpeg_io::AvInterruptState interrupt_;
 };
 
+// 让 result.streams 跟上"扫描期间新增的 AVStream"。
+// MPEG-PS / TS 这类容器允许 demuxer 在扫描中途 avformat_new_stream（读到新的
+// program / stream id），而流摘要只在打开阶段建过一次。不补齐就会用越界的
+// stream_index 去索引 result.streams —— dothack2.mpg 实测 heap-buffer-overflow。
+// 只补建、不改主轨，也不清理已有条目。
+void SyncStreamDigests(AVFormatContext* fmt, model::AnalysisResult& result);
+
 } // namespace videoeye

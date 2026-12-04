@@ -258,7 +258,7 @@ macOS 代码路径是通的（音频走 AudioQueue、`linux-*` preset 在 macOS 
 7. **原始媒体**: 打开 `.yuv`（YUV420P）/ `.rgb`（RGB24）/ `.raw` 时输入宽高，按原始像素序列逐帧查看；`.raw` 会先询问类型，选裸 PCM 则改为输入采样格式 / 采样率 / 声道（`.pcm` 直接进入后者）
 8. **查支持范围**: `帮助` → `支持的格式与编解码器...` —— 封装格式（读/写）、编解码器（解码/编码）、协议、硬件加速类型，可按关键字搜索并导出 CSV
 
-**批量 QC 与报告**：单文件分析、目录批量扫描、双文件对比与报告导出都在 GUI 的「报告与批量 QC」页完成 —— 选模板 → 分析 → 看结论 → 导出（JSON / CSV / HTML / PDF / TXT）。模板接受内置 id（`general` / `broadcast` / `hls-vod` / `short-video` / `archive-master`）或自定义 JSON 文件。
+**批量 QC 与报告**：单文件分析、目录批量扫描、双文件对比与报告导出都在 GUI 的「报告与批量 QC」页完成 —— 选模板 → 分析 → 看结论 → 导出（JSON / CSV / HTML / PDF / TXT）。模板接受内置 id（`general` / `broadcast` / `hls-vod` / `short-video` / `archive-master`）或自定义 JSON 文件。`general` 对「目标值取决于分发用途」的判据（响度目标、真峰值上限、是否需要音视频轨）只提示不扣分 —— 广播 -23 LUFS、短视频 -14 LUFS、手机直出 -16 LUFS 都算合格，拿单一目标当验收会把正常素材整批判成不通过；要按交付口径判定请选对应模板。
 
 ## 测试
 
@@ -299,12 +299,12 @@ TSan 会报 Qt6 自身的数据竞争（Qt 不是 TSan-clean 的库），真红�
 <!-- BEGIN GENERATED TEST SUMMARY -->
 | 指标 | 数量 |
 |---|---|
-| 测试可执行文件 | 194 |
-| ctest 用例组（gtest 可执行文件） | 194 |
+| 测试可执行文件 | 195 |
+| ctest 用例组（gtest 可执行文件） | 195 |
 | python 脚本用例组（非 gtest） | 20 |
-| gtest 用例声明（含 `TEST` / `TEST_F` / `TEST_P`） | 2742 |
+| gtest 用例声明（含 `TEST` / `TEST_F` / `TEST_P`） | 2755 |
 
-启用测试且找到 Python 时，静态注册的 ctest 用例组共 **214 = 194 + 20**。
+启用测试且找到 Python 时，静态注册的 ctest 用例组共 **215 = 195 + 20**。
 这里统计源码中的测试声明，不代表本次已运行通过的数量；参数化测试运行时可能展开成多个用例。
 <!-- END GENERATED TEST SUMMARY -->
 

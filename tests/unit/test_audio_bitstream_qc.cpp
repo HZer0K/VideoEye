@@ -12,6 +12,7 @@
 
 #include <string>
 
+#include "core/analysis/codec/AudioBitstreamParser.h"
 #include "core/domain/model/AnalysisResult.h"
 #include "core/domain/model/QcReport.h"
 #include "core/qc/QcRuleDefaults.h"
@@ -246,4 +247,56 @@ TEST(AudioBitstreamRulesTest, NoBitstreamAnalysisMeansNoIssues) {
     EXPECT_FALSE(HasIssue(report, "audio.bitstream.container_mismatch"));
     EXPECT_FALSE(HasIssue(report, "audio.bitstream.param_change"));
     EXPECT_FALSE(HasIssue(report, "audio.dialnorm.missing"));
+}
+
+// ---- HE-AAC 的 SBR / PS 不能被当成"参数对不上" ----
+// 语料实测（150 个合法样本）：30 条 container_mismatch 里 26 条是这两类误报。
+// HE-AAC 的 ADTS/LATM 头写核心采样率，SBR 把输出翻倍；PS 用单声道核心合成双声道。
+// 容器声明的是解码输出参数，所以"位流是容器的一半"是正常形态。
+TEST(AudioHeaderMismatchTest, HalfRateOnAacIsSbrNotMismatch) {
+    using videoeye::AudioHeaderMismatch;
+    for (int container : {44100, 48000, 32000}) {
+        EXPECT_EQ(ClassifySampleRateMismatch(model::AudioBitstreamCodec::AacAdts, container, container / 2),
+                  AudioHeaderMismatch::HeAacSbrCoreRate)
+            << container;
+        EXPECT_EQ(ClassifySampleRateMismatch(model::AudioBitstreamCodec::AacRaw, container, container / 2),
+                  AudioHeaderMismatch::HeAacSbrCoreRate)
+            << container;
+    }
+}
+
+TEST(AudioHeaderMismatchTest, NonDoubleRateIsStillRealMismatch) {
+    using videoeye::AudioHeaderMismatch;
+    // 3 倍、或不相干的值：SBR 只解释 2 倍关系，不能拿它当万能豁免。
+    EXPECT_EQ(ClassifySampleRateMismatch(model::AudioBitstreamCodec::AacAdts, 44100, 11025),
+              AudioHeaderMismatch::RealMismatch);
+    EXPECT_EQ(ClassifySampleRateMismatch(model::AudioBitstreamCodec::AacAdts, 44100, 48000),
+              AudioHeaderMismatch::RealMismatch);
+}
+
+TEST(AudioHeaderMismatchTest, HalfRateIsOnlyExcusedForAac) {
+    using videoeye::AudioHeaderMismatch;
+    // AC-3 / MP3 没有 SBR：半速就是真的写错了。
+    EXPECT_EQ(ClassifySampleRateMismatch(model::AudioBitstreamCodec::Ac3, 48000, 24000),
+              AudioHeaderMismatch::RealMismatch);
+    EXPECT_EQ(ClassifySampleRateMismatch(model::AudioBitstreamCodec::Mp3, 44100, 22050),
+              AudioHeaderMismatch::RealMismatch);
+}
+
+TEST(AudioHeaderMismatchTest, MonoCoreStereoContainerIsPs) {
+    using videoeye::AudioHeaderMismatch;
+    EXPECT_EQ(ClassifyChannelMismatch(model::AudioBitstreamCodec::AacRaw, 2, 1), AudioHeaderMismatch::HeAacPsMonoCore);
+    EXPECT_EQ(ClassifyChannelMismatch(model::AudioBitstreamCodec::AacAdts, 2, 1), AudioHeaderMismatch::HeAacPsMonoCore);
+    // 其它形态照旧按真不一致报：容器 6 / 位流 4 这类是真实配置差异。
+    EXPECT_EQ(ClassifyChannelMismatch(model::AudioBitstreamCodec::Ac3, 6, 4), AudioHeaderMismatch::RealMismatch);
+    EXPECT_EQ(ClassifyChannelMismatch(model::AudioBitstreamCodec::AacRaw, 6, 2), AudioHeaderMismatch::RealMismatch);
+    // 反向（容器 1 / 位流 2）不是 PS，不豁免。
+    EXPECT_EQ(ClassifyChannelMismatch(model::AudioBitstreamCodec::AacRaw, 1, 2), AudioHeaderMismatch::RealMismatch);
+}
+
+TEST(AudioHeaderMismatchTest, MissingDeclarationsAreNotMismatches) {
+    using videoeye::AudioHeaderMismatch;
+    EXPECT_EQ(ClassifySampleRateMismatch(model::AudioBitstreamCodec::AacAdts, 0, 22050),
+              AudioHeaderMismatch::Consistent);
+    EXPECT_EQ(ClassifyChannelMismatch(model::AudioBitstreamCodec::AacRaw, 2, 0), AudioHeaderMismatch::Consistent);
 }

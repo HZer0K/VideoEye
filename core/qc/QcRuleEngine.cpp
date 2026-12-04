@@ -143,6 +143,11 @@ model::QcReport QcRuleEngine::Evaluate(const model::AnalysisResult& result) cons
             continue;
         auto issues = CheckRule(rule, result);
         for (auto& issue : issues) {
+            // 模板可以把整条规则声明为"只提示不扣分"。判据取决于分发用途时（响度目标、
+            // 真峰值上限、是否需要音轨）这是唯一诚实的处理：照实报出来供人判断，
+            // 但不让它把总评打成"不通过"。逐条规则自己设的 advisory 优先（如 visual.review）。
+            if (rule.advisory)
+                issue.advisory = true;
             report.issues.push_back(std::move(issue));
         }
     }

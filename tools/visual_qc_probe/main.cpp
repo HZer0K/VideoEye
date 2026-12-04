@@ -128,6 +128,9 @@ std::vector<IndexRow> LoadIndex(const fs::path& index_path) {
         };
         IndexRow row;
         row.path = get(col, "path");
+        // 索引里的 path 用反斜杠（Windows 侧生成）。Linux 上 fs::path 不把 '\\'
+        // 当分隔符，不转换就会一路 "在 --root 下找不到"。统一成 '/'，两个平台都认。
+        std::replace(row.path.begin(), row.path.end(), '\\', '/');
         row.category = get(col, "category");
         row.source = get(col, "source");
         row.container = get(col, "container");
@@ -138,6 +141,56 @@ std::vector<IndexRow> LoadIndex(const fs::path& index_path) {
             rows.push_back(std::move(row));
     }
     return rows;
+}
+
+// 从探针自己落盘的 CSV 里读回 path 列（第一列）。支持 CSV 的引号包裹与 "" 转义，
+// 因为路径里理论上可以出现逗号。
+std::vector<std::string> LoadPathColumn(const fs::path& csv_path) {
+    std::vector<std::string> paths;
+    std::ifstream in(csv_path, std::ios::binary);
+    if (!in) {
+        std::cerr << "无法打开路径清单: " << csv_path.string() << "\n";
+        return paths;
+    }
+    std::string line;
+    bool header = true;
+    while (std::getline(in, line)) {
+        if (!line.empty() && line.back() == '\r')
+            line.pop_back();
+        if (line.size() >= 3 && static_cast<unsigned char>(line[0]) == 0xEF &&
+            static_cast<unsigned char>(line[1]) == 0xBB && static_cast<unsigned char>(line[2]) == 0xBF) {
+            line.erase(0, 3);
+        }
+        if (line.empty())
+            continue;
+        if (header) {
+            header = false;
+            continue;
+        }
+        std::string cell;
+        if (line.front() == '"') {
+            for (std::size_t i = 1; i < line.size();) {
+                if (line[i] == '"') {
+                    if (i + 1 < line.size() && line[i + 1] == '"') {
+                        cell.push_back('"');
+                        i += 2;
+                        continue;
+                    }
+                    break;
+                }
+                cell.push_back(line[i++]);
+            }
+        } else {
+            const std::size_t comma = line.find(',');
+            cell = line.substr(0, comma == std::string::npos ? line.size() : comma);
+        }
+        if (!cell.empty()) {
+            // 与 LoadIndex 保持一致：旧 CSV 里的反斜杠路径在 Linux 上必须转成 '/'。
+            std::replace(cell.begin(), cell.end(), '\\', '/');
+            paths.push_back(std::move(cell));
+        }
+    }
+    return paths;
 }
 
 std::string CsvCell(const std::string& text) {
@@ -220,6 +273,7 @@ void PrintUsage() {
                  "  --depth <d>          fast / standard / deep（默认 standard）\n"
                  "  --budget-ms <n>      单文件分析预算（默认 180000，0 = 不限）\n"
                  "  --seed <n>           抽样随机种子（默认 20261202，同一语料可复现）\n"
+                 "  --paths-file <csv>   按给定 CSV 里的 path 列逐条分析（用于复跑历史批次，严格可比）\n"
                  "  --filter <substr>    只保留路径含该子串的样本\n"
                  "  --exclude <substr>   跳过路径含该子串的样本（可重复；用于避开已知会让进程退出的样本）\n"
                  "  --verbose            打印分析器日志（默认只打 WARNING 以上，避免刷屏）\n"
@@ -242,6 +296,7 @@ int main(int argc, char** argv) {
     int budget_ms = 180000;
     unsigned seed = 20261202u;
     std::string filter;
+    fs::path paths_file;
     std::vector<std::string> excludes;
     bool verbose = false;
     bool no_blockiness = false;
@@ -279,6 +334,8 @@ int main(int argc, char** argv) {
             seed = static_cast<unsigned>(std::strtoul(next("--seed").c_str(), nullptr, 10));
         else if (arg == "--filter")
             filter = next("--filter");
+        else if (arg == "--paths-file")
+            paths_file = next("--paths-file");
         else if (arg == "--exclude")
             excludes.push_back(next("--exclude"));
         else if (arg == "--verbose")
@@ -351,14 +408,53 @@ int main(int argc, char** argv) {
         return 1;
     }
 
-    // 固定种子打散：语料是按来源目录排的，直接取前 N 会全落在同一个来源上
-    // （例如全是 matroska 测试片），误报率就没有代表性。
-    std::sort(candidates.begin(), candidates.end(),
-              [](const IndexRow& a, const IndexRow& b) { return a.path < b.path; });
-    std::mt19937 rng(seed);
-    std::shuffle(candidates.begin(), candidates.end(), rng);
-    if (limit > 0 && static_cast<int>(candidates.size()) > limit)
-        candidates.resize(static_cast<std::size_t>(limit));
+    // 给了 --paths-file 就只跑这批：用于"改完代码复跑同一批样本"，
+    // 前后结果才严格可比。曾经靠固定种子抽样做对照，结果两次运行的候选集合
+    // 本身就不同（150 个只重叠 17 个），把"配置变化"误读成了"修复生效"。
+    if (!paths_file.empty()) {
+        const std::vector<std::string> wanted = LoadPathColumn(paths_file);
+        if (wanted.empty()) {
+            std::cerr << "读不到路径清单: " << paths_file.string() << "\n";
+            return 1;
+        }
+        std::map<std::string, IndexRow> by_path;
+        for (const IndexRow& row : rows)
+            by_path.emplace(row.path, row);
+        std::vector<IndexRow> picked;
+        std::size_t not_in_index = 0;
+        std::size_t not_on_disk = 0;
+        for (const std::string& path : wanted) {
+            auto it = by_path.find(path);
+            if (it == by_path.end()) {
+                ++not_in_index;
+                continue;
+            }
+            if (!fs::exists(root / fs::u8path(path))) {
+                ++not_on_disk;
+                continue;
+            }
+            picked.push_back(it->second);
+        }
+        if (picked.empty()) {
+            std::cerr << "路径清单里没有可分析的样本（不在索引 " << not_in_index << " / 不在磁盘 " << not_on_disk
+                      << "）\n";
+            return 1;
+        }
+        if (not_in_index > 0 || not_on_disk > 0) {
+            std::cout << "清单 " << wanted.size() << " 条，跳过 " << not_in_index << " 条不在索引 / " << not_on_disk
+                      << " 条不在磁盘\n";
+        }
+        candidates = std::move(picked);
+    } else {
+        // 固定种子打散：语料是按来源目录排的，直接取前 N 会全落在同一个来源上
+        // （例如全是 matroska 测试片），误报率就没有代表性。
+        std::sort(candidates.begin(), candidates.end(),
+                  [](const IndexRow& a, const IndexRow& b) { return a.path < b.path; });
+        std::mt19937 rng(seed);
+        std::shuffle(candidates.begin(), candidates.end(), rng);
+        if (limit > 0 && static_cast<int>(candidates.size()) > limit)
+            candidates.resize(static_cast<std::size_t>(limit));
+    }
 
     std::cout << "候选 " << candidates.size() << " 个文件（语料根 " << root.string() << "，档位 " << depth << "）\n";
 

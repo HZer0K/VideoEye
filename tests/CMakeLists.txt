@@ -690,6 +690,14 @@ target_link_libraries(test_analysis_session PRIVATE
 )
 add_test(NAME AnalysisSessionTests COMMAND test_analysis_session)
 
+# 扫描期间动态增流（MPEG-PS 多 program）必须补齐 result.streams，否则
+# PacketScanLoop 会越界索引。dothack2.mpg 是实测样本（ASan 下稳定报 heap-buffer-overflow）。
+videoeye_add_test(test_stream_digest_sync
+    unit/test_stream_digest_sync.cpp
+)
+target_link_libraries(test_stream_digest_sync PRIVATE VideoEyeAnalysis)
+add_test(NAME StreamDigestSyncTests COMMAND test_stream_digest_sync)
+
 # ============================================================
 # 测试 5: FrameData 模型 (依赖 FFmpeg)
 # ============================================================
@@ -938,7 +946,7 @@ add_test(NAME DimensionStatusTests COMMAND test_dimension_status)
 videoeye_add_test(test_audio_bitstream_qc
     unit/test_audio_bitstream_qc.cpp
 )
-target_link_libraries(test_audio_bitstream_qc PRIVATE VideoEyeQcRules)
+target_link_libraries(test_audio_bitstream_qc PRIVATE VideoEyeQcRules VideoEyeAnalysis)
 add_test(NAME AudioBitstreamRulesTests COMMAND test_audio_bitstream_qc)
 
 # =================================================

@@ -57,6 +57,9 @@ struct QcRuleOverride {
     double threshold = 0.0;
     bool has_severity = false;
     model::IssueSeverity severity = model::IssueSeverity::Warning;
+    // 只提示、不计分。见 model::QcRule::advisory —— 用于"判据取决于分发用途"的规则。
+    bool has_advisory = false;
+    bool advisory = true;
 };
 
 struct QcProfile {

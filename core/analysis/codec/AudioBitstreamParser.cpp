@@ -1409,4 +1409,38 @@ bool AudioBitstreamParser::ParseAacProgramConfig(const uint8_t* data, size_t siz
     return out.valid;
 }
 
+namespace {
+
+bool IsAacFamily(model::AudioBitstreamCodec codec) {
+    return codec == model::AudioBitstreamCodec::AacAdts || codec == model::AudioBitstreamCodec::AacLatm ||
+           codec == model::AudioBitstreamCodec::AacRaw;
+}
+
+} // namespace
+
+AudioHeaderMismatch ClassifySampleRateMismatch(model::AudioBitstreamCodec codec, int container_rate,
+                                               int bitstream_rate) {
+    if (container_rate <= 0 || bitstream_rate <= 0)
+        return AudioHeaderMismatch::Consistent; // 任一侧没有声明值就不构成"对不上"
+    if (container_rate == bitstream_rate)
+        return AudioHeaderMismatch::Consistent;
+    // SBR 只存在于 AAC 家族；其它编码的半速关系就是真不一致。
+    if (IsAacFamily(codec) && container_rate == bitstream_rate * 2)
+        return AudioHeaderMismatch::HeAacSbrCoreRate;
+    return AudioHeaderMismatch::RealMismatch;
+}
+
+AudioHeaderMismatch ClassifyChannelMismatch(model::AudioBitstreamCodec codec, int container_channels,
+                                            int bitstream_channels) {
+    if (container_channels <= 0 || bitstream_channels <= 0)
+        return AudioHeaderMismatch::Consistent;
+    if (container_channels == bitstream_channels)
+        return AudioHeaderMismatch::Consistent;
+    // PS 的特征：核心是单声道，解码出立体声。只认 2 vs 1 这一种形态，
+    // 容器 6 声道 / 位流 2 声道之类照旧按真不一致报。
+    if (IsAacFamily(codec) && container_channels == 2 && bitstream_channels == 1)
+        return AudioHeaderMismatch::HeAacPsMonoCore;
+    return AudioHeaderMismatch::RealMismatch;
+}
+
 } // namespace videoeye

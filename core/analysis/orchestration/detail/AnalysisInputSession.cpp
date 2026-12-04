@@ -298,42 +298,68 @@ void AnalysisInputSession::FillLegacyContainerFacts(model::AnalysisResult& resul
     }
 }
 
+namespace {
+
+// 单条流摘要。抽出来是为了让"扫描期间动态增流"能补齐同口径的条目，
+// 而不是在别处再抄一份字段列表（抄一份就必然会漏掉后加的字段）。
+model::StreamDigest MakeStreamDigest(const AVStream* st, unsigned index, double file_duration) {
+    model::StreamDigest digest;
+    digest.index = static_cast<int>(index);
+    digest.media_type = static_cast<int>(st->codecpar->codec_type);
+    digest.attached_picture = (st->disposition & AV_DISPOSITION_ATTACHED_PIC) != 0;
+    const AVCodecID codec_id = st->codecpar->codec_id;
+    const char* codec_name = avcodec_get_name(codec_id);
+    digest.codec_name = codec_name ? codec_name : "";
+    const char* profile = avcodec_profile_name(codec_id, st->codecpar->profile);
+    digest.profile_name = profile ? profile : "";
+    digest.width = st->codecpar->width;
+    digest.height = st->codecpar->height;
+    if (st->avg_frame_rate.num > 0 && st->avg_frame_rate.den > 0) {
+        digest.avg_fps = av_q2d(st->avg_frame_rate);
+    }
+    digest.sample_rate = st->codecpar->sample_rate;
+    digest.channels = st->codecpar->ch_layout.nb_channels;
+    digest.bitrate_bps = (st->codecpar->bit_rate > 0) ? st->codecpar->bit_rate : 0;
+    const double tb = av_q2d(st->time_base);
+    if (st->start_time != AV_NOPTS_VALUE && tb > 0.0) {
+        digest.start_seconds = static_cast<double>(st->start_time) * tb;
+    }
+    if (st->duration != AV_NOPTS_VALUE && tb > 0.0) {
+        digest.duration_seconds = static_cast<double>(st->duration) * tb;
+    } else {
+        digest.duration_seconds = file_duration;
+    }
+    return digest;
+}
+
+} // namespace
+
+void SyncStreamDigests(AVFormatContext* fmt, model::AnalysisResult& result) {
+    // MPEG-PS / TS 这类容器允许**扫描期间新增流**：demuxer 读到新的 program 或
+    // stream id 就 avformat_new_stream 建一条 AVStream，而流摘要只在打开阶段建过一次。
+    // 不同步的后果是拿越界的 stream_index 去索引 result.streams —— 实测
+    // dothack2.mpg（多 program 的 MPEG-PS）直接 heap-buffer-overflow：
+    // 索引 3~7 打到只有 3 条记录的 vector 之外。
+    // 只补建、不动主轨：主轨是打开阶段的结论，扫描中途改会让人对不上报告。
+    if (fmt == nullptr)
+        return;
+    const unsigned total = fmt->nb_streams;
+    while (result.streams.size() < total) {
+        const unsigned index = static_cast<unsigned>(result.streams.size());
+        result.streams.push_back(MakeStreamDigest(fmt->streams[index], index, result.duration_seconds));
+    }
+}
+
 void AnalysisInputSession::BuildStreamDigests(model::AnalysisResult& result) {
     // ---- 流摘要 ----
     // 主轨在这里就定下来：Probe 结束、还没逐包扫描时，报告/UI 就已经要按主轨取摘要。
     result.primary_video_stream_index = SelectAnalysisStream(fmt_, AVMEDIA_TYPE_VIDEO);
     result.primary_audio_stream_index = SelectAnalysisStream(fmt_, AVMEDIA_TYPE_AUDIO);
     const double file_duration = result.duration_seconds;
+    result.streams.clear();
     result.streams.reserve(fmt_->nb_streams);
     for (unsigned i = 0; i < fmt_->nb_streams; ++i) {
-        AVStream* st = fmt_->streams[i];
-        model::StreamDigest digest;
-        digest.index = static_cast<int>(i);
-        digest.media_type = static_cast<int>(st->codecpar->codec_type);
-        digest.attached_picture = (st->disposition & AV_DISPOSITION_ATTACHED_PIC) != 0;
-        const AVCodecID codec_id = st->codecpar->codec_id;
-        const char* codec_name = avcodec_get_name(codec_id);
-        digest.codec_name = codec_name ? codec_name : "";
-        const char* profile = avcodec_profile_name(codec_id, st->codecpar->profile);
-        digest.profile_name = profile ? profile : "";
-        digest.width = st->codecpar->width;
-        digest.height = st->codecpar->height;
-        if (st->avg_frame_rate.num > 0 && st->avg_frame_rate.den > 0) {
-            digest.avg_fps = av_q2d(st->avg_frame_rate);
-        }
-        digest.sample_rate = st->codecpar->sample_rate;
-        digest.channels = st->codecpar->ch_layout.nb_channels;
-        digest.bitrate_bps = (st->codecpar->bit_rate > 0) ? st->codecpar->bit_rate : 0;
-        const double tb = av_q2d(st->time_base);
-        if (st->start_time != AV_NOPTS_VALUE && tb > 0.0) {
-            digest.start_seconds = static_cast<double>(st->start_time) * tb;
-        }
-        if (st->duration != AV_NOPTS_VALUE && tb > 0.0) {
-            digest.duration_seconds = static_cast<double>(st->duration) * tb;
-        } else {
-            digest.duration_seconds = file_duration;
-        }
-        result.streams.push_back(std::move(digest));
+        result.streams.push_back(MakeStreamDigest(fmt_->streams[i], i, file_duration));
     }
 }
 

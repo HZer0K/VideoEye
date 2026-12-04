@@ -41,10 +41,16 @@ std::vector<QcRule> DefaultQcRules() {
         "重封装时加 -movflags +faststart，或用 qt-faststart 前置 moov。");
 
     add("container.missing_video", "缺少视频流", IssueCategory::Container, IssueSeverity::Warning, QcRuleOp::NonZero,
-        0.0, "", "文件中没有视频流。", "确认转码参数是否误用了 -vn。");
+        0.0, "",
+        "文件中没有视频流。纯音频（播客/音乐）本来就不需要视频轨，所以通用模板只提示不扣分；"
+        "交付场景请用广播/短视频模板检查。",
+        "确认转码参数是否误用了 -vn。");
 
     add("container.missing_audio", "缺少音频流", IssueCategory::Container, IssueSeverity::Warning, QcRuleOp::NonZero,
-        0.0, "", "文件中没有音频流。", "确认转码参数是否误用了 -an。");
+        0.0, "",
+        "文件中没有音频流。是否需要音轨取决于用途：屏幕录制、监控、Bink/G2M 一类视频格式本来就没有"
+        "音轨，所以通用模板只提示不扣分；交付场景请用广播/短视频模板按错误处理。",
+        "确认转码参数是否误用了 -an。");
 
     add("container.extension_mismatch", "扩展名与实际容器不符", IssueCategory::Container, IssueSeverity::Warning,
         QcRuleOp::NonZero, 0.0, "",
@@ -905,12 +911,19 @@ std::vector<QcRule> DefaultQcRules() {
 
     // ---- 音频 QC（core/analysis/quality/AudioQcAnalyzer.h，需解码音频）----
     // 目标响度窗口写成"上限 / 下限"两条规则，便于在「规则与阈值」页直接改容差
+    // 响度目标没有通用正确答案：广播 EBU R128 是 -23 ±1 LUFS，短视频平台 -14 ±1，手机直出
+    // 常见 -16。所以通用模板把这条降为"只提示不扣分"（见 BuiltinQcProfiles 的 general），
+    // 默认阈值仍按广播口径保留，供 broadcast 模板直接使用。
     add("audio.loudness.target_high", "响度高于目标", IssueCategory::Audio, IssueSeverity::Warning,
-        QcRuleOp::MaxExceeded, -22.0, "LUFS", "积分响度高于目标上限（默认 -23 ± 1 LUFS），平台会做衰减或触发响度归一。",
-        "整体衰减到目标响度：ffmpeg -af loudnorm=I=-23:TP=-1:LRA=11 或 volume=-Xd。");
+        QcRuleOp::MaxExceeded, -22.0, "LUFS",
+        "积分响度高于目标上限（默认按广播 -23 ± 1 LUFS）。目标取决于分发用途：短视频 -14 ±1、"
+        "手机直出常为 -16，按广播口径衡量都会命中，所以通用模板只提示不扣分。",
+        "确认目标响度后整体衰减：ffmpeg -af loudnorm=I=-23:TP=-1:LRA=11 或 volume=-Xd。");
 
     add("audio.loudness.target_low", "响度低于目标", IssueCategory::Audio, IssueSeverity::Warning, QcRuleOp::MinBelow,
-        -24.0, "LUFS", "积分响度低于目标下限（默认 -23 ± 1 LUFS），观众需要手动调大音量。",
+        -24.0, "LUFS",
+        "积分响度低于目标下限（默认按广播 -23 ± 1 LUFS）。同样取决于分发用途：按广播口径衡量，"
+        "静音段多或内容本身轻的合法素材会大量命中，所以通用模板只提示不扣分。",
         "提升整体增益到目标响度，注意同时守住真峰值上限（如 -1 dBTP）。");
 
     add("audio.loudness.range", "响度动态范围过大", IssueCategory::Audio, IssueSeverity::Warning, QcRuleOp::MaxExceeded,
@@ -918,7 +931,9 @@ std::vector<QcRule> DefaultQcRules() {
         "适度压缩动态：-af loudnorm=LRA=11 或加轻度限幅/压缩。");
 
     add("audio.true_peak", "真峰值超过上限", IssueCategory::Audio, IssueSeverity::Error, QcRuleOp::MaxExceeded, -1.0,
-        "dBTP", "4× 过采样真峰值超过交付上限，转码/播放端可能出现削波失真。",
+        "dBTP",
+        "4× 过采样真峰值超过交付上限 -1 dBTP。这是**交付**上限：有损编码解码后峰值普遍上抬 0.3~1 dB，"
+        "消费级母带落在 +0.5 dBTP 附近是常态，所以通用模板只提示不扣分；需要按交付验收请用广播/短视频模板。",
         "加真峰值限幅：-af loudnorm=TP=-1 或 alimiter/limiter，留 1 dB 余量。");
 
     add("audio.clipping", "存在削波", IssueCategory::Audio, IssueSeverity::Error, QcRuleOp::NonZero, 0.0, "样本",

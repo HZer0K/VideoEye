@@ -27,6 +27,11 @@ struct QcRule {
     double threshold = 0.0; // 阈值（单位见 unit）
     std::string unit;       // 阈值单位, 如 "s" / "kbps" / "%" / ""
     bool enabled = true;
+    // 只提示、不计分。给"判据取决于用途而没有通用正确答案"的规则用：典型是响度目标
+    // （广播 -23 LUFS / 短视频 -14 LUFS / 手机拍摄 -16 LUFS 都算合格）与是否需要音轨。
+    // 与 severity 正交：严重度仍然描述"偏了多少"，但问题不进 ComputeQcScore。
+    // 语义不同于 enabled=false：enabled 是"这项没查"，advisory 是"查到了，请人工判断"。
+    bool advisory = false;
     std::string description; // 规则说明
     std::string suggestion;  // 命中后的修复建议
 };

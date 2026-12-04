@@ -4,9 +4,14 @@
 #include <string>
 #include <vector>
 
+#include "core/domain/model/AnalysisResult.h"
+#include "core/domain/model/QcRule.h"
 #include "core/qc/QcProfile.h"
 #include "core/qc/QcProfileMapper.h"
+#include "core/qc/QcRuleEngine.h"
 
+using videoeye::model::ComputeQcScore;
+using videoeye::qc::BuildRulesForProfile;
 using videoeye::qc::BuiltinQcProfiles;
 using videoeye::qc::FindBuiltinQcProfile;
 using videoeye::qc::LoadQcProfileFromFile;
@@ -91,6 +96,93 @@ TEST(QcProfileTest, OverrideApplyChangesThreshold) {
         }
     }
     EXPECT_TRUE(ok);
+}
+
+// 通用模板把"取决于分发用途"的判据降为只提示：响度目标 / 真峰值 / 是否需要音轨。
+// 它们没有通用正确答案（广播 -23、短视频 -14、手机拍摄 -16 都合格），当扣分项会把
+// 正常消费级素材整批判成不通过 —— 语料 150 个合法样本里这三项命中 129 条。
+TEST(QcProfileTest, GeneralProfileMarksPurposeDependentRulesAsAdvisory) {
+    const QcProfile* general = FindBuiltinQcProfile("general");
+    ASSERT_NE(general, nullptr);
+    const std::vector<videoeye::model::QcRule> rules = BuildRulesForProfile(*general);
+
+    const char* const expected[] = {"audio.loudness.target_high", "audio.loudness.target_low", "audio.true_peak",
+                                    "container.missing_audio", "container.missing_video"};
+    for (const char* id : expected) {
+        const videoeye::model::QcRule* rule = videoeye::model::FindQcRule(rules, id);
+        ASSERT_NE(rule, nullptr) << id;
+        EXPECT_TRUE(rule->advisory) << id;
+        // 只提示不等于不检查：规则仍然启用，问题照旧进报告。
+        EXPECT_TRUE(rule->enabled) << id;
+    }
+    // 不相关的规则不能被一起降级（否则通用模板就没脾气了）。
+    const videoeye::model::QcRule* structural = videoeye::model::FindQcRule(rules, "video.gop.max_seconds");
+    ASSERT_NE(structural, nullptr);
+    EXPECT_FALSE(structural->advisory);
+}
+
+// 反过来钉住：广播模板不给这三项开口子 —— 交付口径是硬的。
+TEST(QcProfileTest, BroadcastProfileKeepsLoudnessScored) {
+    const QcProfile* broadcast = FindBuiltinQcProfile("broadcast");
+    ASSERT_NE(broadcast, nullptr);
+    const std::vector<videoeye::model::QcRule> rules = BuildRulesForProfile(*broadcast);
+    for (const char* id : {"audio.loudness.target_high", "audio.loudness.target_low", "audio.true_peak"}) {
+        const videoeye::model::QcRule* rule = videoeye::model::FindQcRule(rules, id);
+        ASSERT_NE(rule, nullptr) << id;
+        EXPECT_FALSE(rule->advisory) << id;
+    }
+}
+
+TEST(QcProfileTest, AdvisoryFlagSurvivesSerialization) {
+    QcProfile profile = *FindBuiltinQcProfile("general");
+    const std::string json = SerializeQcProfile(profile);
+    QcProfile reparsed;
+    std::string err;
+    ASSERT_TRUE(ParseQcProfileJson(json, reparsed, err)) << err;
+    bool seen = false;
+    for (const auto& item : reparsed.overrides) {
+        if (item.id != "audio.true_peak")
+            continue;
+        EXPECT_TRUE(item.has_advisory);
+        EXPECT_TRUE(item.advisory);
+        seen = true;
+    }
+    EXPECT_TRUE(seen);
+}
+
+// 端到端：模板声明的 advisory 要真的让问题"进报告但不扣分"。
+// 只验 model::QcRule::advisory 字段会被引擎读到、issue 会被打标、ComputeQcScore 会跳过，
+// 三段都不能断 —— 中间任何一段断了，用户看到的就是"我选了通用模板还是被判不通过"。
+TEST(QcProfileTest, AdvisoryIssuesAreListedButNotScoredUnderGeneralProfile) {
+    videoeye::model::AnalysisResult result;
+    result.file_path = "video_only.mp4";
+    result.container_format = "mov,mp4,m4a,3gp,3g2,mj2";
+    result.duration_seconds = 60.0;
+
+    const videoeye::qc::QcRuleEngine general_engine(BuildRulesForProfile(*FindBuiltinQcProfile("general")));
+    const videoeye::model::QcReport general_report = general_engine.Evaluate(result);
+
+    const videoeye::qc::QcRuleEngine default_engine;
+    const videoeye::model::QcReport default_report = default_engine.Evaluate(result);
+
+    auto find_issue = [](const videoeye::model::QcReport& report,
+                         const std::string& id) -> const videoeye::model::DiagnosticIssue* {
+        for (const auto& issue : report.issues) {
+            if (issue.rule_id == id)
+                return &issue;
+        }
+        return nullptr;
+    };
+
+    const videoeye::model::DiagnosticIssue* general_issue = find_issue(general_report, "container.missing_audio");
+    ASSERT_NE(general_issue, nullptr) << "通用模板仍要报出缺音频，只是不扣分";
+    EXPECT_TRUE(general_issue->advisory);
+
+    const videoeye::model::DiagnosticIssue* default_issue = find_issue(default_report, "container.missing_audio");
+    ASSERT_NE(default_issue, nullptr);
+    EXPECT_FALSE(default_issue->advisory) << "默认规则集不该被模板的豁免污染";
+
+    EXPECT_GT(ComputeQcScore(general_report.issues), ComputeQcScore(default_report.issues));
 }
 
 // 离线 QC 入口必须真的开启视觉画质维度。这里钉住的是"装了要接电"：
