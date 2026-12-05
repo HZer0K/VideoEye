@@ -779,6 +779,78 @@ TEST(StreamingPackageTest, OversizeSubPlaylistIsMarkedInsteadOfBreakingMaster) {
     fs::remove_all(root);
 }
 
+// ---- 分片数被 max_segments_per_playlist 截断：子项标记必须浮到包级 ----
+//
+// 包级 truncated 是"输出不完整"的唯一读取点（面板的"输出已按上限截断"、
+// JSON 的 output_truncated、结构图完整性条）。子项 pl.truncated 单独置位时
+// 这些消费者全都看不到，大清单会被当成"声明的就这么多"照常出结论。
+TEST(StreamingPackageTest, HlsSegmentCapSetsPackageTruncated) {
+    const fs::path root = MakeTempDir("hls_segment_cap");
+    ASSERT_TRUE(WriteFile(root / "index.m3u8", MakeMediaPlaylistText(5)));
+
+    HlsManifestOptions capped;
+    capped.max_segments_per_playlist = 3;
+    StreamingPackageResult truncated;
+    videoeye::HlsManifestAnalyzer hls;
+    ASSERT_TRUE(hls.AnalyzeFile((root / "index.m3u8").string(), truncated, capped));
+
+    EXPECT_TRUE(truncated.valid);
+    ASSERT_EQ(1u, truncated.playlists.size());
+    EXPECT_TRUE(truncated.playlists[0].truncated);
+    EXPECT_EQ(3, truncated.playlists[0].SegmentCount());
+    EXPECT_TRUE(truncated.truncated);
+
+    // 上限放宽后同一份清单不得带"已截断"—— 证明包级标志确实由截断引起
+    HlsManifestOptions roomy;
+    roomy.max_segments_per_playlist = 10;
+    StreamingPackageResult complete;
+    ASSERT_TRUE(hls.AnalyzeFile((root / "index.m3u8").string(), complete, roomy));
+    EXPECT_FALSE(complete.playlists[0].truncated);
+    EXPECT_FALSE(complete.truncated);
+
+    fs::remove_all(root);
+}
+
+// ---- DASH 分片展开被 max_segments_per_representation 截断：同样要浮到包级 ----
+TEST(StreamingPackageTest, DashSegmentCapSetsPackageTruncated) {
+    const fs::path root = MakeTempDir("dash_segment_cap");
+    const std::string mpd = "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n"
+                            "<MPD xmlns=\"urn:mpeg:dash:schema:mpd:2011\" type=\"static\" "
+                            "mediaPresentationDuration=\"PT20S\">\n"
+                            "  <Period id=\"0\">\n"
+                            "    <AdaptationSet contentType=\"video\" mimeType=\"video/mp4\">\n"
+                            "      <Representation id=\"v0\" bandwidth=\"800000\">\n"
+                            "        <SegmentTemplate timescale=\"1000\" duration=\"4000\" startNumber=\"1\" "
+                            "media=\"v0/seg-$Number$.m4s\"/>\n"
+                            "      </Representation>\n"
+                            "    </AdaptationSet>\n"
+                            "  </Period>\n</MPD>\n";
+    ASSERT_TRUE(WriteFile(root / "index.mpd", mpd));
+
+    videoeye::DashManifestAnalyzer dash;
+
+    DashManifestOptions capped;
+    capped.max_segments_per_representation = 3;
+    StreamingPackageResult truncated;
+    ASSERT_TRUE(dash.AnalyzeFile((root / "index.mpd").string(), truncated, capped));
+
+    EXPECT_TRUE(truncated.valid);
+    ASSERT_EQ(1u, truncated.representations.size());
+    EXPECT_TRUE(truncated.representations[0].truncated);
+    EXPECT_EQ(3u, truncated.representations[0].segments.size());
+    EXPECT_TRUE(truncated.truncated);
+
+    DashManifestOptions roomy;
+    roomy.max_segments_per_representation = 10;
+    StreamingPackageResult complete;
+    ASSERT_TRUE(dash.AnalyzeFile((root / "index.mpd").string(), complete, roomy));
+    EXPECT_FALSE(complete.representations[0].truncated);
+    EXPECT_EQ(5u, complete.representations[0].segments.size());
+    EXPECT_FALSE(complete.truncated);
+
+    fs::remove_all(root);
+}
+
 // ===========================================================================
 // 取消链路：大包被取消后必须停手，且绝不允许把半成品当成有效结果发布
 //

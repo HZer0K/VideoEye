@@ -880,6 +880,13 @@ bool DashManifestAnalyzer::ParseText(const std::string& text, const std::string&
         }
     }
 
+    // 分片展开被 max_segments_per_representation 截断时，包级也要置位。
+    // 报告与 UI 只读这一个标志（JSON output_truncated / "输出已按上限截断"），
+    // representation 自己的 truncated 不汇总就会静默：一份按 5000 段截断的
+    // 大 MPD 会被读成"声明了 5000 段"的完整结论。
+    for (const model::DashRepresentationInfo& rep : out.representations)
+        out.truncated = out.truncated || rep.truncated;
+
     return true;
 }
 

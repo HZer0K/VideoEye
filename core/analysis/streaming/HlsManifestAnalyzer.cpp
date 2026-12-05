@@ -820,6 +820,13 @@ bool ParseLines(const std::vector<std::string>& lines, const std::string& base_d
             out.error_message = "媒体播放列表里没有分片";
     }
 
+    // 子项（playlist / 分片 / 标记）被 max_* 上限截断时，包级也要置位。
+    // 报告与 UI 只读这一个标志（"输出已按上限截断" / JSON output_truncated /
+    // 结构图的"清单解析已达上限"），子项上的 truncated 不会自己浮上来 ——
+    // 不汇总的话，5000 段以后的清单会被当成"声明的就这么多"照常出结论。
+    for (const model::MediaPlaylistInfo& pl : out.playlists)
+        out.truncated = out.truncated || pl.truncated;
+
     MarkLocalFiles(out, cancel);
     return out.valid;
 }
