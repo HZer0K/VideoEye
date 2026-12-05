@@ -47,6 +47,19 @@ model::IssueSeverity MapDefectSeverity(model::VisualDefectSeverity severity) {
     return model::IssueSeverity::Info;
 }
 
+// 常见显示宽高比。DAR 判定只回答"这个比例是否离谱"，所以列表要覆盖电影/电视/
+// 竖屏的主要交付比例；离最近一项的差值才是指标（见 video.aspect.dar_unusual）。
+struct CommonDar {
+    double value;
+    const char* label;
+};
+constexpr CommonDar kCommonDars[] = {
+    {1.0, "1:1"},         {3.0 / 4.0, "3:4"}, {4.0 / 5.0, "4:5"}, {9.0 / 16.0, "9:16"},
+    {4.0 / 3.0, "4:3"},   {5.0 / 4.0, "5:4"}, {3.0 / 2.0, "3:2"}, {16.0 / 10.0, "16:10"},
+    {16.0 / 9.0, "16:9"}, {1.85, "1.85:1"},   {1.9, "1.90:1"},    {2.0, "2:1"},
+    {2.35, "2.35:1"},     {2.39, "2.39:1"},   {2.76, "2.76:1"},   {21.0 / 9.0, "21:9"},
+};
+
 } // namespace
 
 // 视频与时间戳规则（video.* / timing.dts_missing）。调用方（CheckRule 前缀路由）
@@ -58,6 +71,119 @@ std::vector<model::DiagnosticIssue> CheckVideoRules(const model::QcRule& rule, c
     // 图片没有真实帧率/时间轴：以 fps 为分母、或假定"连续帧"的规则（低 bpp、
     // 奇数分辨率要求）对静图天然不成立，按图片语义直接跳过。
     const bool image_input = model::IsImageInput(result.container_format, result.file_extension);
+
+    // ---------- 视频解码覆盖（画质 QC 维度）----------
+    //
+    // 与 audio.qc.incomplete 同构：解码失败 / 应解帧数远多于实解帧数时，画面结论
+    // 只能代表已解码的那一段。维度没执行（快速档把画质 QC 关掉、没有视频轨）时
+    // 直接跳过 —— 不能把"没测"读成"没问题"，也不能凭空报不完整。
+    if (rule.id == "video.qc.incomplete") {
+        const model::DimensionStatus* dimension = result.FindDimension(model::AnalysisDimension::VisualQuality);
+        if (!result.DimensionExecuted(model::AnalysisDimension::VisualQuality))
+            return issues;
+
+        const model::VisualDefectReport& visual = result.visual_qc;
+        double weight = 0.0;
+        std::string detail;
+        if (visual.decode.packets_failed > 0 || visual.decode.frames_failed > 0) {
+            weight += static_cast<double>(visual.decode.packets_failed + visual.decode.frames_failed);
+            detail = "解码失败 " + std::to_string(visual.decode.packets_failed) + " 包 / " +
+                     std::to_string(visual.decode.frames_failed) + " 帧取样失败";
+            if (visual.decode.first_failure_seconds >= 0.0) {
+                detail += "（首个在 " + FormatValue(visual.decode.first_failure_seconds, 2) + " s，最后在 " +
+                          FormatValue(visual.decode.last_failure_seconds, 2) + " s）";
+            }
+        }
+
+        if (dimension != nullptr && dimension->capability == model::AnalysisCapability::Failed) {
+            if (weight <= 0.0)
+                weight = 1.0;
+            detail = dimension->failure_reason.empty() ? "视频解码没有产出可用帧" : dimension->failure_reason;
+        } else if (dimension != nullptr && dimension->has_coverage && dimension->units_total > 0) {
+            const int64_t decoded = visual.total_frames;
+            const double decoded_ratio = static_cast<double>(decoded) / static_cast<double>(dimension->units_total);
+            // 与 AnalysisResultAssembler 的 kUnexplainedDeficit 同一口径：一成以内的
+            // 缺口可以用「容器时长比视频轨长 / 标称帧率取整」解释，超过就不是估算误差。
+            constexpr double kUnexplainedDeficit = 0.10;
+            if (decoded_ratio < 1.0 - kUnexplainedDeficit) {
+                weight += 1.0;
+                if (!detail.empty())
+                    detail += "；";
+                detail += "按视频时长与帧率应解 " + std::to_string(dimension->units_total) + " 帧，实际解出 " +
+                          std::to_string(decoded) + " 帧（缺口 " + FormatValue((1.0 - decoded_ratio) * 100.0, 1) +
+                          "%）";
+            }
+        }
+
+        if (Triggered(rule, weight)) {
+            issues.push_back(make_issue(weight, detail + "。画面结论只代表已解码的时间段。", model::TimeRange::Global(),
+                                        result.primary_video_stream_index));
+        }
+        return issues;
+    }
+
+    // ---------- 码流封装自洽（avcC/hvcC 的 NAL 长度前缀宽度）----------
+    if (rule.id == "video.bitstream.nal_length_mismatch") {
+        const model::SliceSeiSummary& slice = result.bitstream_analysis.slice_sei;
+        if (!slice.analyzed || slice.nal_length_mismatch_packets <= 0)
+            return issues;
+        std::string detail = "avcC/hvcC 声明的 NAL 长度前缀为 " + std::to_string(slice.declared_nal_length_size) +
+                             " 字节，但有 " + std::to_string(slice.nal_length_mismatch_packets) +
+                             " 个媒体包按该宽度切不出 NAL";
+        if (slice.detected_nal_length_size > 0) {
+            detail += "（实际链在 " + std::to_string(slice.detected_nal_length_size) + " 字节宽度下自洽）";
+        }
+        issues.push_back(make_issue(static_cast<double>(slice.nal_length_mismatch_packets), detail + "。",
+                                    model::TimeRange::Global(), result.primary_video_stream_index));
+        return issues;
+    }
+
+    // ---------- 显示宽高比（SAR / DAR）----------
+    if (rule.id == "video.aspect.sar_unusual" || rule.id == "video.aspect.dar_unusual") {
+        const model::StreamDigest* video = result.FirstVideoStream();
+        // 图片的 SAR 没有容器语义；SAR 未标注（0/0）时没有判定依据，不猜。
+        if (image_input || video == nullptr || video->width <= 0 || video->height <= 0 ||
+            video->sample_aspect_ratio_num <= 0 || video->sample_aspect_ratio_den <= 0)
+            return issues;
+        const double sar =
+            static_cast<double>(video->sample_aspect_ratio_num) / static_cast<double>(video->sample_aspect_ratio_den);
+        if (rule.id == "video.aspect.sar_unusual") {
+            const double factor = std::max(sar, 1.0 / sar);
+            if (Triggered(rule, factor)) {
+                issues.push_back(make_issue(factor,
+                                            "像素宽高比为 " + std::to_string(video->sample_aspect_ratio_num) + ":" +
+                                                std::to_string(video->sample_aspect_ratio_den) + "（偏离方形的倍数 " +
+                                                FormatValue(factor, 2) + "，阈值 " + ThresholdText(rule) + "）。",
+                                            model::TimeRange::Global(), video->index));
+            }
+            return issues;
+        }
+
+        // DAR = 宽 / 高 × SAR。方形像素下的特殊画面比例（如 1920x800 的 2.4:1）
+        // 是创作选择，不是元数据错误 —— 只有 SAR 明确非方形时才判定 DAR 是否离谱。
+        if (std::fabs(sar - 1.0) < 1e-6)
+            return issues;
+        const double dar = sar * static_cast<double>(video->width) / static_cast<double>(video->height);
+        const CommonDar* nearest = nullptr;
+        double deviation = 1e30;
+        for (const CommonDar& candidate : kCommonDars) {
+            const double d = std::fabs(dar - candidate.value);
+            if (d < deviation) {
+                deviation = d;
+                nearest = &candidate;
+            }
+        }
+        if (nearest != nullptr && Triggered(rule, deviation)) {
+            issues.push_back(make_issue(
+                deviation,
+                "显示宽高比为 " + FormatValue(dar, 3) + "（" + std::to_string(video->width) + "x" +
+                    std::to_string(video->height) + "，SAR " + std::to_string(video->sample_aspect_ratio_num) + ":" +
+                    std::to_string(video->sample_aspect_ratio_den) + "），最接近的常见比例是 " + nearest->label +
+                    "，偏差 " + FormatValue(deviation, 3) + "（阈值 " + ThresholdText(rule) + "）。",
+                model::TimeRange::Global(), video->index));
+        }
+        return issues;
+    }
 
     // ---------- 码率 ----------
     if (rule.id == "video.bitrate.peak_ratio") {

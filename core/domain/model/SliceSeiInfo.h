@@ -143,6 +143,14 @@ struct SliceSeiSummary {
     int packets_scanned = 0;
     bool truncated = false; // 达到上限提前收工
 
+    // ---- NAL 长度前缀自洽 ----
+    // MP4/MOV/fMP4 的媒体包是 `[N 字节长度][NAL]`，N 来自 avcC/hvcC 的
+    // lengthSizeMinusOne。配置记录被改坏（例如 4 改成 2）时，巡检器按声明宽度
+    // 一个 NAL 也切不出来 —— 外观上和"这条流没有 slice/SEI"完全一样。
+    int declared_nal_length_size = 0;        // 配置记录声明的宽度（0 = 未声明）
+    int detected_nal_length_size = 0;        // 实测链自洽的宽度（0 = 无法判定）
+    int64_t nal_length_mismatch_packets = 0; // 声明宽度切不开、实际宽度能切开的包数
+
     std::string Summary() const;
 };
 

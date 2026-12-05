@@ -110,6 +110,9 @@ public:
     }
 
 private:
+    // 记下"声明宽度与实际码流不符"（只在真正找到可用宽度时调用）
+    void NoteNalLengthMismatch(int detected_prefix_bytes);
+
     void InspectH264(const uint8_t* data, size_t size);
     void InspectHevc(const uint8_t* data, size_t size);
     void InspectVvc(const uint8_t* data, size_t size);
@@ -156,6 +159,10 @@ private:
     int packets_ = 0;
     NalFraming framing_ = NalFraming::Auto;
     int prefix_bytes_ = 0;
+    // 配置记录（avcC/hvcC）声明的原始宽度，1..4 都保留：
+    // 3 不是合法的 prefix_bytes_（切分只接受 1/2/4），但它仍是"容器说了什么"的证据，
+    // 用于和实际宽度对账。
+    int declared_prefix_bytes_ = 0;
 
     std::vector<model::H264SpsInfo> h264_sps_list_;
     std::vector<model::H264PpsInfo> h264_pps_list_;

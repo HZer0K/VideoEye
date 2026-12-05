@@ -247,6 +247,73 @@ void ValidateTrack(model::Mp4SampleTableResult& out, model::Mp4TrackSampleTable&
                   "确认是否为 VFR 源；必要时用 -vsync cfr 规整时间戳。", model::IssueSeverity::Info,
                   static_cast<int>(t.track_id), zero_duration);
     }
+
+    // ---- stts 单样本时长异常 / sum(stts) 与 mdhd.duration 不符 ----
+    //
+    // 一类很隐蔽的"拉长时长"手法：把某一帧的 sample_delta 改成接近整段时长
+    // （典型是第二个音频帧）。各表样本数完全自洽、chunk 偏移也不越界，于是上面
+    // 所有检查一条都命中不了；但播放器/时长统计会误以为整段都有内容，实际可能
+    // 只有开头一小段可解码。
+    if (t.has_stts && !out.fragmented && !t.samples_truncated && t.media_timescale > 0 && t.stts_sample_count == n &&
+        t.samples.size() >= 3) {
+        std::vector<uint32_t> durations;
+        durations.reserve(t.samples.size());
+        uint64_t delta_sum = 0;
+        for (const model::Mp4Sample& s : t.samples) {
+            durations.push_back(s.duration);
+            delta_sum += s.duration;
+        }
+        std::vector<uint32_t> sorted = durations;
+        std::sort(sorted.begin(), sorted.end());
+        const uint32_t median = sorted[sorted.size() / 2];
+        const uint64_t half_track = t.media_duration / 2;
+
+        int anomalous = 0;
+        uint32_t worst = 0;
+        uint32_t worst_index = 0;
+        for (size_t i = 0; i < durations.size(); ++i) {
+            const uint32_t d = durations[i];
+            // 单个样本超过整轨一半、且远高于相邻样本的中位数：正常的 VFR 抖动
+            // 不会出现这种量级（真实素材里单帧最长也不会占半条轨）。
+            if (half_track > 0 && d > half_track && static_cast<uint64_t>(d) > static_cast<uint64_t>(median) * 4u) {
+                ++anomalous;
+                if (d > worst) {
+                    worst = d;
+                    worst_index = static_cast<uint32_t>(i);
+                }
+            }
+        }
+        const double track_ms = static_cast<double>(t.media_duration) * 1000.0 / t.media_timescale;
+        const double median_ms = static_cast<double>(median) * 1000.0 / t.media_timescale;
+        if (anomalous > 0) {
+            const double worst_ms = static_cast<double>(worst) * 1000.0 / t.media_timescale;
+            PushIssue(out, C::kSampleDurationAnomaly, "样本时长异常",
+                      "Track " + std::to_string(t.track_id) + " 有 " + std::to_string(anomalous) +
+                          " 个样本的 stts 时长超过整轨一半（最长样本 #" + std::to_string(worst_index) + " 为 " +
+                          Ms(worst_ms) + "，中位 " + Ms(median_ms) + "，整轨 " + Ms(track_ms) +
+                          "）。这种写法会让时长统计与播放器误以为整段都有内容，实际可能只有开头一小段可解码。",
+                      "重新封装并让 muxer 重写 stts（ffmpeg -c copy）；若为工具刻意改写时长，按原始帧率重建时间轴。",
+                      IssueSeverity::Warning, static_cast<int>(t.track_id), anomalous, worst_index, true,
+                      static_cast<double>(anomalous));
+        } else if (!t.has_elst && t.media_duration > 0) {
+            // sum(stts) 与 mdhd.duration 对不上：同样的"声明时长 / 实际样本"脱节，
+            // 只是差得没到"单样本占一半"那么夸张。容差按 10% 与 1 秒取大者，
+            // 避免帧率取整与最后一帧的边界误差被当成问题。
+            // 带 elst 的轨道跳过：剪辑工具常用 edit list 表达"只取媒体的一部分"，
+            // mdhd.duration 与 stts 之和本来就可能不同，那不是矛盾。
+            const double delta_ms = static_cast<double>(delta_sum) * 1000.0 / t.media_timescale;
+            const double diff_ms = std::fabs(delta_ms - track_ms);
+            const double tolerance_ms = std::max(1000.0, track_ms * 0.10);
+            if (diff_ms > tolerance_ms) {
+                PushIssue(out, C::kSampleDurationAnomaly, "样本总时长与声明时长不符",
+                          "Track " + std::to_string(t.track_id) + " 的 stts 样本时长之和为 " + Ms(delta_ms) +
+                              "，mdhd.duration 声明 " + Ms(track_ms) + "（相差 " + Ms(diff_ms) +
+                              "）。容器对「整段有多长」与「样本实际覆盖多久」给出了互相矛盾的答案。",
+                          "重新封装让 muxer 重写 mdhd.duration 与 stts；若文件被截断请重新获取源文件。",
+                          IssueSeverity::Warning, static_cast<int>(t.track_id), 1, 0, false, diff_ms, tolerance_ms);
+            }
+        }
+    }
     if (discontinuity > 0) {
         PushIssue(out, C::kOffsetDiscontinuity, "chunk 内样本偏移不连续",
                   "Track " + std::to_string(t.track_id) + " 有 " + std::to_string(discontinuity) +

@@ -85,6 +85,11 @@ std::string SliceSeiSummary::Summary() const {
     if (truncated) {
         out += " [窗口截断，仅扫描前 " + std::to_string(packets_scanned) + " 个包]";
     }
+    if (nal_length_mismatch_packets > 0) {
+        out += " [NAL 长度前缀与配置不符：avcC/hvcC 声明 " + std::to_string(declared_nal_length_size) +
+               " 字节，实际链在 " + std::to_string(detected_nal_length_size) + " 字节下自洽（" +
+               std::to_string(nal_length_mismatch_packets) + " 个包）]";
+    }
     return out;
 }
 

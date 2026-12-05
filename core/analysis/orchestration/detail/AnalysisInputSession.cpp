@@ -314,6 +314,15 @@ model::StreamDigest MakeStreamDigest(const AVStream* st, unsigned index, double 
     digest.profile_name = profile ? profile : "";
     digest.width = st->codecpar->width;
     digest.height = st->codecpar->height;
+    // 像素宽高比：优先 AVStream 级（mov demuxer 会把 pasp 盒写到流上），
+    // 其次 codecpar。0/1 与 0/0 都表示"未标注"，统一存 0/0。
+    AVRational sar = st->sample_aspect_ratio;
+    if (sar.num <= 0 || sar.den <= 0)
+        sar = st->codecpar->sample_aspect_ratio;
+    if (sar.num > 0 && sar.den > 0) {
+        digest.sample_aspect_ratio_num = sar.num;
+        digest.sample_aspect_ratio_den = sar.den;
+    }
     if (st->avg_frame_rate.num > 0 && st->avg_frame_rate.den > 0) {
         digest.avg_fps = av_q2d(st->avg_frame_rate);
     }

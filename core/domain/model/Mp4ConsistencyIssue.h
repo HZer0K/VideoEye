@@ -30,6 +30,7 @@ constexpr const char* kZeroSizeSample = "container.mp4.zero_size_sample";
 constexpr const char* kNegativeCts = "container.mp4.negative_cts";
 constexpr const char* kDtsNotMonotonic = "container.mp4.dts_not_monotonic";
 constexpr const char* kZeroDuration = "container.mp4.zero_duration_sample";
+constexpr const char* kSampleDurationAnomaly = "container.mp4.sample_duration_anomaly";
 constexpr const char* kOffsetDiscontinuity = "container.mp4.sample_offset_gap";
 constexpr const char* kFirstSampleNotSync = "container.mp4.first_sample_not_sync";
 constexpr const char* kStssCountMismatch = "container.mp4.stss_count_mismatch";

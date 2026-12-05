@@ -231,6 +231,7 @@ void VideoEsInspector::Reset(int codec_id, const Options& options) {
     // （不在这里保留上一份文件的值 —— 那正是 N6 那类"状态漏到下一份"的来源。）
     framing_ = NalFraming::Auto;
     prefix_bytes_ = 0;
+    declared_prefix_bytes_ = 0;
     h264_sps_list_.clear();
     h264_pps_list_.clear();
     hevc_sps_ = model::HevcSpsInfo();
@@ -282,8 +283,16 @@ void VideoEsInspector::Reset(int codec_id, const Options& options) {
 
 void VideoEsInspector::SetNalFraming(NalFraming framing, int prefix_bytes) {
     framing_ = framing;
-    // 只接受 1/2/4；其它值当"未知"处理，交给 Auto 去逐宽度试
+    // 配置记录声明了什么（1..4）先原样留下，用于和实际码流对账；
+    // 切分只接受 1/2/4，其它宽度（只可能是 3）当"未知"交给 Auto 逐宽度试。
+    declared_prefix_bytes_ = (prefix_bytes >= 1 && prefix_bytes <= 4) ? prefix_bytes : 0;
     prefix_bytes_ = (prefix_bytes == 1 || prefix_bytes == 2 || prefix_bytes == 4) ? prefix_bytes : 0;
+}
+
+void VideoEsInspector::NoteNalLengthMismatch(int detected_prefix_bytes) {
+    ++result_.nal_length_mismatch_packets;
+    if (result_.detected_nal_length_size == 0)
+        result_.detected_nal_length_size = detected_prefix_bytes;
 }
 
 void VideoEsInspector::SetH264ParameterSets(const model::H264SpsInfo& sps, const model::H264PpsInfo& pps) {
@@ -440,13 +449,45 @@ void VideoEsInspector::ForEachNalUnit(const uint8_t* data, size_t size, NalSynta
     //   * 少数 fMP4 先在包内以 Annex B 塞一组 SPS/PPS 再跟长度前缀的 slice：
     //     链验证不过（起始码 00 00 00 01 会被读成"长度 1"），自然落到下面的
     //     起始码分支，两头都不丢。
-    if (framing_ == NalFraming::Auto && prefix_bytes_ > 0 &&
-        ExtradataParser::LooksLikeLengthPrefixed(data, size, prefix_bytes_)) {
+    auto parse_length_prefixed = [&](int width) {
         bool truncated = false;
-        ExtradataParser::ForEachLengthPrefixedNalUnit(data, size, syntax, prefix_bytes_, &truncated, fn);
+        ExtradataParser::ForEachLengthPrefixedNalUnit(data, size, syntax, width, &truncated, fn);
         if (truncated)
             result_.truncated = true;
-        return;
+    };
+
+    // 声明宽度切不开时，找出真正能切开的宽度（4 → 2 → 1，排除声明值本身）。
+    // 只在包不是以起始码开头时使用：包内 Annex B 参数集 + 长度前缀 slice 的混合包
+    // 会走下面的起始码分支，不能算成"配置记录写错"。
+    auto detect_alternate_width = [&](int exclude) -> int {
+        const int widths[3] = {4, 2, 1};
+        for (int w : widths) {
+            if (w == exclude)
+                continue;
+            if (ExtradataParser::LooksLikeLengthPrefixed(data, size, w))
+                return w;
+        }
+        return 0;
+    };
+
+    if (framing_ == NalFraming::Auto && prefix_bytes_ > 0) {
+        if (ExtradataParser::LooksLikeLengthPrefixed(data, size, prefix_bytes_)) {
+            parse_length_prefixed(prefix_bytes_);
+            return;
+        }
+        if (!has_start_code) {
+            const int detected = detect_alternate_width(prefix_bytes_);
+            if (detected > 0) {
+                NoteNalLengthMismatch(detected);
+                parse_length_prefixed(detected);
+                return;
+            }
+            // 链不自洽又找不到替代宽度：按声明宽度尽力切（截断由 truncated 标记）。
+            parse_length_prefixed(prefix_bytes_);
+            return;
+        }
+        // 包以起始码开头：这是「包内先 Annex B 参数集」的混合包，落到下面的
+        // 起始码分支，不能因为声明宽度切不开就整包丢掉。
     }
 
     if (framing_ == NalFraming::AnnexB || (framing_ == NalFraming::Auto && has_start_code)) {
@@ -456,10 +497,7 @@ void VideoEsInspector::ForEachNalUnit(const uint8_t* data, size_t size, NalSynta
 
     // 长度前缀：给了宽度就只信它；没给就按 4 → 2 → 1 依次验证（4 字节是绝对主流）
     if (prefix_bytes_ > 0) {
-        bool truncated = false;
-        ExtradataParser::ForEachLengthPrefixedNalUnit(data, size, syntax, prefix_bytes_, &truncated, fn);
-        if (truncated)
-            result_.truncated = true;
+        parse_length_prefixed(prefix_bytes_);
         return;
     }
 
@@ -467,8 +505,12 @@ void VideoEsInspector::ForEachNalUnit(const uint8_t* data, size_t size, NalSynta
     for (int w : candidates) {
         if (!ExtradataParser::LooksLikeLengthPrefixed(data, size, w))
             continue;
-        bool truncated = false;
+        // 配置记录声明过宽度（例如被改成 3，切分只接受 1/2/4）却与实测不符：
+        // 记下这条矛盾。slice/SEI 仍然照常产出，只是不再"静默正常"。
+        if (declared_prefix_bytes_ > 0 && w != declared_prefix_bytes_)
+            NoteNalLengthMismatch(w);
         size_t visited = 0;
+        bool truncated = false;
         ExtradataParser::ForEachLengthPrefixedNalUnit(data, size, syntax, w, &truncated,
                                                       [&fn, &visited](const NalView& view) {
                                                           ++visited;
@@ -918,6 +960,8 @@ bool VideoEsInspector::ParseH264SliceHeader(const uint8_t* data, size_t size, bo
 
 void VideoEsInspector::Finish() {
     result_.analyzed = true;
+    // 配置记录声明了什么，供规则层与面板对账（与实际带宽不符时 mismatch 计数会 > 0）。
+    result_.declared_nal_length_size = declared_prefix_bytes_;
     model::SliceSummary& out = result_.slices;
     if (!slice_types_.empty()) {
         out.analyzed = true;

@@ -206,3 +206,122 @@ TEST(VisualQcRules, NotExecutedDimensionProducesNoIssues) {
     EXPECT_FALSE(HasIssue(report, "visual.defects"));
     EXPECT_FALSE(HasIssue(report, "visual.defects_severe"));
 }
+
+// ============================================================================
+// 视频解码覆盖（video.qc.incomplete）
+//
+// 与 audio.qc.incomplete 同构：解码失败 / 应解帧数远多于实解帧数时，画面结论
+// 只代表已解码的那一段。维度没执行（快速档关闭画质 QC）时必须静默跳过。
+// ============================================================================
+
+TEST(VideoQcRules, IncompleteRuleSkipsWhenVisualDimensionNotExecuted) {
+    model::AnalysisResult result = MakeResult(false);
+    result.visual_qc.decode.packets_failed = 5;
+    result.visual_qc.decode.frames_failed = 1;
+
+    const model::QcReport report = qc::QcRuleEngine().Evaluate(result);
+    EXPECT_FALSE(HasIssue(report, "video.qc.incomplete")) << "没执行过画质 QC 不能报解码不完整";
+}
+
+TEST(VideoQcRules, IncompleteRuleReportsDecodeFailures) {
+    model::AnalysisResult result = MakeResult(true);
+    result.visual_qc.decode.packets_failed = 3;
+    result.visual_qc.decode.frames_failed = 1;
+    result.visual_qc.decode.first_failure_seconds = 0.4;
+    result.visual_qc.decode.last_failure_seconds = 0.8;
+
+    const model::QcReport report = qc::QcRuleEngine().Evaluate(result);
+    model::DiagnosticIssue issue;
+    ASSERT_TRUE(HasIssue(report, "video.qc.incomplete", &issue));
+    EXPECT_EQ(issue.severity, model::IssueSeverity::Warning);
+    EXPECT_DOUBLE_EQ(issue.metric_value, 4.0);
+    EXPECT_NE(issue.detail.find("3"), std::string::npos);
+}
+
+TEST(VideoQcRules, IncompleteRuleReportsCoverageGap) {
+    // 声明时长 × 帧率应解 1500 帧，实际只解出 150 帧（8 秒的文件只解出 0.5 秒的
+    // 那种场景），即便没有任何解码错误记账也必须报。
+    model::AnalysisResult result = MakeResult(true);
+    result.visual_qc.total_frames = 150;
+    result.visual_qc.analyzed_frames = 150;
+
+    const model::QcReport report = qc::QcRuleEngine().Evaluate(result);
+    model::DiagnosticIssue issue;
+    ASSERT_TRUE(HasIssue(report, "video.qc.incomplete", &issue));
+    EXPECT_NE(issue.detail.find("1500"), std::string::npos) << "要说清应解多少帧";
+    EXPECT_NE(issue.detail.find("150"), std::string::npos) << "要说清实际解出多少帧";
+}
+
+TEST(VideoQcRules, CompleteDecodeProducesNoIncompleteIssue) {
+    const model::QcReport report = qc::QcRuleEngine().Evaluate(MakeResult(true));
+    EXPECT_FALSE(HasIssue(report, "video.qc.incomplete"));
+}
+
+// ============================================================================
+// 像素宽高比 / 显示宽高比（video.aspect.*）
+// ============================================================================
+
+namespace {
+
+model::AnalysisResult MakeAspectResult(int width, int height, int sar_num, int sar_den) {
+    model::AnalysisResult result;
+    result.file_path = "test.mp4";
+    result.container_format = "mov,mp4,m4a,3gp,3g2,mj2";
+    result.duration_seconds = 60.0;
+
+    model::StreamDigest video;
+    video.index = 0;
+    video.media_type = 0;
+    video.codec_name = "h264";
+    video.width = width;
+    video.height = height;
+    video.sample_aspect_ratio_num = sar_num;
+    video.sample_aspect_ratio_den = sar_den;
+    result.streams.push_back(video);
+    result.primary_video_stream_index = 0;
+    return result;
+}
+
+} // namespace
+
+TEST(VideoAspectRules, SquarePixelsProduceNoIssue) {
+    const model::QcReport report = qc::QcRuleEngine().Evaluate(MakeAspectResult(1920, 1080, 1, 1));
+    EXPECT_FALSE(HasIssue(report, "video.aspect.sar_unusual"));
+    EXPECT_FALSE(HasIssue(report, "video.aspect.dar_unusual"));
+}
+
+TEST(VideoAspectRules, AnamorphicSdDarIsCommon) {
+    // 720x576 + SAR 16:15 → DAR 4:3，是合法的变形 SD，不该报。
+    const model::QcReport report = qc::QcRuleEngine().Evaluate(MakeAspectResult(720, 576, 16, 15));
+    EXPECT_FALSE(HasIssue(report, "video.aspect.sar_unusual"));
+    EXPECT_FALSE(HasIssue(report, "video.aspect.dar_unusual"));
+}
+
+TEST(VideoAspectRules, ExtremeSarIsFlagged) {
+    const model::QcReport report = qc::QcRuleEngine().Evaluate(MakeAspectResult(1920, 1080, 4, 1));
+    model::DiagnosticIssue issue;
+    ASSERT_TRUE(HasIssue(report, "video.aspect.sar_unusual", &issue));
+    EXPECT_EQ(issue.severity, model::IssueSeverity::Warning);
+    EXPECT_GT(issue.metric_value, 2.0);
+}
+
+TEST(VideoAspectRules, TamperedSarMakesDarUnusual) {
+    // 1920x1080 被改成 SAR 2:1 → DAR 3.56，远离任何常见比例。
+    const model::QcReport report = qc::QcRuleEngine().Evaluate(MakeAspectResult(1920, 1080, 2, 1));
+    model::DiagnosticIssue issue;
+    ASSERT_TRUE(HasIssue(report, "video.aspect.dar_unusual", &issue));
+    EXPECT_EQ(issue.severity, model::IssueSeverity::Warning);
+    EXPECT_GT(issue.metric_value, 0.05);
+}
+
+TEST(VideoAspectRules, UnknownSarProducesNoIssue) {
+    const model::QcReport report = qc::QcRuleEngine().Evaluate(MakeAspectResult(1920, 1080, 0, 0));
+    EXPECT_FALSE(HasIssue(report, "video.aspect.sar_unusual"));
+    EXPECT_FALSE(HasIssue(report, "video.aspect.dar_unusual")) << "没有标注 SAR 时不能猜";
+}
+
+TEST(VideoAspectRules, SquarePixelUltraWideIsNotFlagged) {
+    // 1920x800 的 2.4:1 是创作选择，不是元数据错误（SAR 没有非方形标注）。
+    const model::QcReport report = qc::QcRuleEngine().Evaluate(MakeAspectResult(1920, 800, 1, 1));
+    EXPECT_FALSE(HasIssue(report, "video.aspect.dar_unusual"));
+}

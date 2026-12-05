@@ -257,6 +257,54 @@ TEST(Mp4SampleTable, FirstSampleNotSyncIsWarning) {
     EXPECT_TRUE(HasCode(r, model::Mp4IssueCode::kFirstSampleNotSync));
 }
 
+// ---- stts 样本时长异常 ----
+
+TEST(Mp4SampleTable, SingleSampleDurationNearTrackLengthIsWarning) {
+    // 手法：把第二个音频帧的 sample_delta 改成接近整轨时长。各表样本数完全自洽，
+    // 只有"单个样本占掉半条轨"这一件事不对。
+    Mp4SampleTableResult r = MakeResult(100000, true);
+    Mp4TrackSampleTable t = MakeTrack(1, "audio", /*timescale=*/1000);
+    AppendSamples(t, 100, 100, 0, /*duration=*/20); // 正常 20 ms 一帧
+    t.samples[1].duration = 1900;                   // 被改坏的那一帧
+    t.media_duration = 2000;
+    r.tracks.push_back(t);
+
+    Mp4SampleTableAnalyzer::Validate(r);
+    const Mp4ConsistencyIssue* issue = FindCode(r, model::Mp4IssueCode::kSampleDurationAnomaly);
+    ASSERT_NE(issue, nullptr);
+    EXPECT_EQ(issue->severity, IssueSeverity::Warning);
+    EXPECT_TRUE(issue->has_sample_index);
+    EXPECT_EQ(issue->sample_index, 1u);
+    EXPECT_EQ(issue->occurrence_count, 1);
+}
+
+TEST(Mp4SampleTable, SampleDurationSumMismatchIsWarning) {
+    // 没有任何单样本占半条轨，但 stts 之和（2 s）与 mdhd.duration（4 s）明显不符。
+    Mp4SampleTableResult r = MakeResult(100000, true);
+    Mp4TrackSampleTable t = MakeTrack(1, "video", /*timescale=*/1000);
+    AppendSamples(t, 100, 100, 0, /*duration=*/20);
+    t.media_duration = 4000;
+    r.tracks.push_back(t);
+
+    Mp4SampleTableAnalyzer::Validate(r);
+    const Mp4ConsistencyIssue* issue = FindCode(r, model::Mp4IssueCode::kSampleDurationAnomaly);
+    ASSERT_NE(issue, nullptr);
+    EXPECT_EQ(issue->severity, IssueSeverity::Warning);
+    EXPECT_FALSE(issue->has_sample_index);
+    EXPECT_NEAR(issue->metric_value, 2000.0, 1.0); // 毫秒
+}
+
+TEST(Mp4SampleTable, ConsistentSttsDurationsProduceNoAnomaly) {
+    Mp4SampleTableResult r = MakeResult(100000, true);
+    Mp4TrackSampleTable t = MakeTrack(1, "video", /*timescale=*/1000);
+    AppendSamples(t, 100, 100, 0, /*duration=*/20);
+    t.media_duration = 2000; // 100 × 20 ms，与 stts 之和一致
+    r.tracks.push_back(t);
+
+    Mp4SampleTableAnalyzer::Validate(r);
+    EXPECT_FALSE(HasCode(r, model::Mp4IssueCode::kSampleDurationAnomaly));
+}
+
 // ---- edit list ----
 
 TEST(Mp4SampleTable, ElstFirstFrameShiftRespectsThreshold) {

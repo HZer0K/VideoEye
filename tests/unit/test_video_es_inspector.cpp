@@ -662,6 +662,95 @@ TEST(VideoEsInspectorTests, H264TruncatedLengthPrefixedPacketIsFlagged) {
 }
 
 // --------------------------------------------------------------------------
+// avcC/hvcC 声明的长度前缀宽度与实际码流不符
+//
+// 手法：把 lengthSizeMinusOne 改成 1/2（声明 2/3 字节），实际媒体包仍是 4 字节。
+// 按声明宽度一个 NAL 都切不出来，外观上和"这条流没有 slice/SEI"完全一样。
+// --------------------------------------------------------------------------
+
+namespace {
+
+std::vector<uint8_t> MakeFourBytePrefixedPacket(const std::vector<uint8_t>& nal) {
+    std::vector<uint8_t> packet;
+    const uint32_t len = static_cast<uint32_t>(nal.size());
+    for (int shift = 24; shift >= 0; shift -= 8)
+        packet.push_back(static_cast<uint8_t>((len >> shift) & 0xFF));
+    packet.insert(packet.end(), nal.begin(), nal.end());
+    return packet;
+}
+
+} // namespace
+
+TEST(VideoEsInspectorTests, DeclaredNalLengthWidthMismatchIsRecordedAndRecovered) {
+    const std::vector<uint8_t> nal = MakeSizedSliceNal(64);
+    const std::vector<uint8_t> packet = MakeFourBytePrefixedPacket(nal);
+
+    VideoEsInspector inspector;
+    inspector.Reset(AV_CODEC_ID_H264);
+    // 配置记录被改成 2 字节（lengthSizeMinusOne = 1），实际是 4 字节
+    inspector.SetNalFraming(VideoEsInspector::NalFraming::Auto, 2);
+    inspector.SetH264ParameterSets(MakeSps(), MakePps(0));
+    inspector.Feed(packet.data(), packet.size());
+    inspector.Finish();
+
+    const auto& result = inspector.result();
+    EXPECT_EQ(result.declared_nal_length_size, 2);
+    EXPECT_EQ(result.detected_nal_length_size, 4);
+    EXPECT_EQ(result.nal_length_mismatch_packets, 1);
+    // 不能只是"记下来了"：按实测宽度继续切，slice 照常产出。
+    EXPECT_EQ(result.slices.slice_count, 1);
+}
+
+TEST(VideoEsInspectorTests, DeclaredThreeByteWidthIsAlsoFlagged) {
+    // 3 不是合法的切分宽度（只接受 1/2/4），但它是配置里写的值，必须参与对账。
+    const std::vector<uint8_t> nal = MakeSizedSliceNal(64);
+    const std::vector<uint8_t> packet = MakeFourBytePrefixedPacket(nal);
+
+    VideoEsInspector inspector;
+    inspector.Reset(AV_CODEC_ID_H264);
+    inspector.SetNalFraming(VideoEsInspector::NalFraming::Auto, 3);
+    inspector.SetH264ParameterSets(MakeSps(), MakePps(0));
+    inspector.Feed(packet.data(), packet.size());
+    inspector.Finish();
+
+    EXPECT_EQ(inspector.result().declared_nal_length_size, 3);
+    EXPECT_EQ(inspector.result().detected_nal_length_size, 4);
+    EXPECT_EQ(inspector.result().nal_length_mismatch_packets, 1);
+    EXPECT_EQ(inspector.result().slices.slice_count, 1);
+}
+
+TEST(VideoEsInspectorTests, ConsistentNalLengthWidthHasNoMismatch) {
+    const std::vector<uint8_t> nal = MakeSizedSliceNal(64);
+    const std::vector<uint8_t> packet = MakeFourBytePrefixedPacket(nal);
+
+    VideoEsInspector inspector;
+    inspector.Reset(AV_CODEC_ID_H264);
+    inspector.SetNalFraming(VideoEsInspector::NalFraming::Auto, 4);
+    inspector.SetH264ParameterSets(MakeSps(), MakePps(0));
+    inspector.Feed(packet.data(), packet.size());
+    inspector.Finish();
+
+    EXPECT_EQ(inspector.result().declared_nal_length_size, 4);
+    EXPECT_EQ(inspector.result().detected_nal_length_size, 0);
+    EXPECT_EQ(inspector.result().nal_length_mismatch_packets, 0);
+}
+
+TEST(VideoEsInspectorTests, AnnexBPacketIsNotTreatedAsNalLengthMismatch) {
+    // TS / 裸流用起始码封装，avcC 的宽度概念不适用：即使声明了 4 也不能算矛盾。
+    const std::vector<uint8_t> packet = MakeAnnexB(0x65, MakeSliceHeader(2, 0, /*idr=*/true));
+
+    VideoEsInspector inspector;
+    inspector.Reset(AV_CODEC_ID_H264);
+    inspector.SetNalFraming(VideoEsInspector::NalFraming::Auto, 4);
+    inspector.SetH264ParameterSets(MakeSps(), MakePps(0));
+    inspector.Feed(packet.data(), packet.size());
+    inspector.Finish();
+
+    EXPECT_EQ(inspector.result().nal_length_mismatch_packets, 0);
+    EXPECT_EQ(inspector.result().slices.slice_count, 1);
+}
+
+// --------------------------------------------------------------------------
 // R4：slice 必须按 pic_parameter_set_id 选参数集
 //
 // 旧实现读掉 pps_id 就丢，永远用"最后见到的那份"。两条 slice 各自引用

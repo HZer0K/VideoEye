@@ -41,6 +41,10 @@ struct StreamDigest {
     std::string profile_name;
     int width = 0;
     int height = 0;
+    // 像素宽高比（SAR）。0/0 = 容器没有标注，不要用 1:1 冒充方形像素：
+    // "没写"和"明确写了 1:1"在判定显示宽高比时是两件事。
+    int sample_aspect_ratio_num = 0;
+    int sample_aspect_ratio_den = 0;
     double avg_fps = 0.0;
     int sample_rate = 0;
     int channels = 0;

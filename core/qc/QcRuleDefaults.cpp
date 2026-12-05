@@ -347,6 +347,13 @@ std::vector<QcRule> DefaultQcRules() {
         QcRuleOp::NonZero, 0.0, "处", "stsz 与 stco/stsc 不自洽，同一 chunk 内样本偏移不等于上一帧结束位置。",
         "重新封装（-c copy）重建 sample table。");
 
+    add("container.mp4.sample_duration_anomaly", "样本时长异常", IssueCategory::Container, IssueSeverity::Warning,
+        QcRuleOp::NonZero, 0.0, "个",
+        "stts 中某个样本的时长接近整轨时长，或全部样本时长之和与 mdhd.duration 明显不符。"
+        "各表样本数可以完全自洽，但时长统计/播放器会误以为整段都有内容，实际可能只有开头一小段可解码。",
+        "重新封装并让 muxer 重写 stts/mdhd.duration（ffmpeg -c copy）；"
+        "若为工具刻意改写时长，按原始帧率重建时间轴。");
+
     add("container.mp4.first_sample_not_sync", "首个样本不是关键帧", IssueCategory::Container, IssueSeverity::Warning,
         QcRuleOp::NonZero, 0.0, "", "起播必须先解码到下一个 IDR，首屏变慢甚至短时花屏。",
         "重新编码时在起点插入 IDR，或把剪辑点挪到关键帧上。");
@@ -648,6 +655,14 @@ std::vector<QcRule> DefaultQcRules() {
         "个别 I 帧远大于平均 I 帧，seek/首屏会产生瞬时带宽尖峰。",
         "降低 I 帧质量权重或调大 GOP；大 IDR 也可能导致首帧解码耗时偏高。");
 
+    add("video.bitstream.nal_length_mismatch", "NAL 长度前缀宽度与配置不符", IssueCategory::Video,
+        IssueSeverity::Warning, QcRuleOp::NonZero, 0.0, "包",
+        "avcC/hvcC 声明的 NAL 长度前缀宽度与实际媒体包不符（例如 lengthSizeMinusOne 被改成 1/2）。"
+        "按声明宽度切不出任何 NAL 时，slice/SEI 巡检会静默给出「没有数据」；"
+        "依赖该配置的播放器/封装工具则可能直接解码失败或只出前几秒。",
+        "按实际码流重写 avcC/hvcC 的 lengthSizeMinusOne（通常为 3，即 4 字节前缀）；"
+        "重新封装/重编码可让 muxer 生成一致的配置记录。");
+
     // ---- 视觉画质 QC（无参考全文件画面体检，core/analysis/quality/VisualDefectAnalyzer.h）----
     // 与上面几条只读元数据的规则不同，这两条的前提是「画质 QC」维度真的执行过
     // （需要完整解码视频，默认关闭）。规则只负责把缺陷条数翻译成问题，
@@ -751,6 +766,25 @@ std::vector<QcRule> DefaultQcRules() {
     add("video.resolution.odd", "分辨率非偶数", IssueCategory::Video, IssueSeverity::Warning, QcRuleOp::NonZero, 0.0,
         "", "宽或高为奇数，4:2:0 采样下多数编码器要求偶数。",
         "缩放至偶数分辨率：-vf scale=trunc(iw/2)*2:trunc(ih/2)*2。");
+
+    add("video.aspect.sar_unusual", "像素宽高比异常", IssueCategory::Video, IssueSeverity::Warning,
+        QcRuleOp::MaxExceeded, 2.0, "倍",
+        "容器标注的像素宽高比（SAR）远离 1:1，超过阈值倍数。常见的变形宽银幕 SAR "
+        "（如 64:45 = 1.42、40:33 = 1.21）远低于该值；数倍于方形的 SAR 通常是元数据被改坏，"
+        "播放器会把画面横向拉伸或压扁。",
+        "按实际像素比例改写 SAR（方形像素写 1:1）：ffmpeg -vf setsar=1 或 -aspect 修正后重封装。");
+
+    add("video.aspect.dar_unusual", "显示宽高比异常", IssueCategory::Video, IssueSeverity::Warning,
+        QcRuleOp::MaxExceeded, 0.05, "",
+        "按「分辨率 × SAR」算出的显示宽高比（DAR）偏离常见比例（1:1、4:3、16:9、16:10、"
+        "5:4、3:2、2.35:1、2.39:1、21:9、9:16 等）。像素宽高比被改坏时，最终画面会被拉伸。",
+        "核对 SAR 与分辨率：方形像素直接 setsar=1；变形素材按 DAR 反推 SAR 后写回容器。");
+
+    add("video.qc.incomplete", "视频解码覆盖不完整", IssueCategory::Video, IssueSeverity::Warning, QcRuleOp::NonZero,
+        0.0, "项",
+        "画质 QC 解码视频时有包/帧失败，或实际解出的帧数明显少于按「时长 × 帧率」应解出的数量。"
+        "此时黑场/冻结/花屏等画面结论只代表已解码的那一段，不能当成整条视频的结论。",
+        "确认解码器是否支持该编码与像素格式；若文件本身只在前几秒可解码，按封装/截断问题修复源文件。");
 
     // ---- 时间戳（PTS 非单调 / 时间戳跳变等同步类问题统一由 TimelineAnalyzer 产出，
     //        以 category=Timing 的 DiagnosticIssue 并入诊断报告，此处不再重复规则） ----
