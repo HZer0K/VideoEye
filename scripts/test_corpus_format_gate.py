@@ -36,9 +36,9 @@ HARD = [
 # 软组：产品没有专用解析器，Unknown / Raw ES / Generic 都合法
 SOFT = [
     ("image", 700, "Unknown"), ("h264", 250, "Raw ES"), ("hevc", 200, "Raw ES"),
-    ("raw-audio", 100, "Raw ES"), ("wav", 70, "Unknown"), ("mp3", 50, "Unknown"),
+    ("raw-audio", 100, "Raw ES"), ("wav", 70, "WAV"), ("mp3", 50, "MPEG Audio"),
     ("vvc", 50, "Raw ES"), ("ivf", 40, "Unknown"), ("webvtt", 30, "Unknown"),
-    ("flac", 30, "Unknown"), ("ass", 30, "Unknown"), ("srt", 20, "Unknown"),
+    ("flac", 30, "FLAC"), ("ass", 30, "Unknown"), ("srt", 20, "Unknown"),
     ("y4m", 20, "Unknown"), ("dtshd", 20, "Unknown"), ("rm", 20, "Generic"),
 ]
 

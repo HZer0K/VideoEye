@@ -1,5 +1,6 @@
 #include "core/analysis/orchestration/FormatDetector.h"
 #include "core/analysis/detail/AnalysisTextUtil.h"
+#include "core/analysis/detail/MpegAudioFrame.h"
 #include "core/analysis/detail/SeqFileReader.h"
 #include <algorithm>
 #include <cctype>
@@ -58,6 +59,18 @@ const std::vector<ExtensionEntry>& ExtensionTable() {
         {"oga", ContainerFormat::OGG},
         {"ogv", ContainerFormat::OGG},
         {"opus", ContainerFormat::OGG}, // .opus 就是 Ogg 封装的 Opus
+        // 纯音频容器：这些格式已有专用结构解析器（AudioStructureAnalyzer），
+        // 不再落在 AudioExtensions() 的 FFmpeg 通用路径里。
+        {"wav", ContainerFormat::WAV},
+        {"wave", ContainerFormat::WAV},
+        {"flac", ContainerFormat::FLAC}, // 原生 fLaC；Ogg/MP4 封装另按各自容器解析
+        {"mp3", ContainerFormat::MPEG_AUDIO},
+        {"mp2", ContainerFormat::MPEG_AUDIO},
+        {"mp1", ContainerFormat::MPEG_AUDIO},
+        {"aif", ContainerFormat::AIFF},
+        {"aiff", ContainerFormat::AIFF},
+        {"aifc", ContainerFormat::AIFF},
+        {"caf", ContainerFormat::CAF},
         // MPEG-PS：与 TS 同属 MPEG-2 System，但 pack header + PES 是另一套解析
         {"mpg", ContainerFormat::MPEG_PS},
         {"mpe", ContainerFormat::MPEG_PS},
@@ -430,6 +443,43 @@ model::ContainerFormat FormatDetector::DetectByMagic(const std::string& file_pat
         if (form == "AVI " || form == "AMV ") {
             return model::ContainerFormat::AVI;
         }
+        // RIFF/WAVE（普通 WAV）。以前只判 AVI，WAV 落到 TS 之前的"他族强签名"
+        // 检查里被挡成 Unknown，于是永远只能靠扩展名兜底、再走 FFmpeg 通用页。
+        if (form == "WAVE") {
+            return model::ContainerFormat::WAV;
+        }
+    }
+
+    // RF64 / BW64：WAV 突破 4 GB 的两个变体，form type 仍是 "WAVE"。
+    if (header.size() >= 12 && (header.compare(0, 4, "RF64") == 0 || header.compare(0, 4, "BW64") == 0) &&
+        header.compare(8, 4, "WAVE") == 0) {
+        return model::ContainerFormat::WAV;
+    }
+
+    // FLAC 原生流：文件头就是 "fLaC"（Ogg FLAC 以 OggS 起头，走 OGG 分支）。
+    if (header.compare(0, 4, "fLaC") == 0) {
+        return model::ContainerFormat::FLAC;
+    }
+
+    // AIFF / AIFC：IFF 的 "FORM" + size + form type。
+    if (header.size() >= 12 && header.compare(0, 4, "FORM") == 0) {
+        const std::string form = header.substr(8, 4);
+        if (form == "AIFF" || form == "AIFC") {
+            return model::ContainerFormat::AIFF;
+        }
+    }
+
+    // CAF：Apple Core Audio Format 的 "caff" 魔数。
+    if (header.compare(0, 4, "caff") == 0) {
+        return model::ContainerFormat::CAF;
+    }
+
+    // MPEG 音频裸流（MP1/MP2/MP3）：ID3v2 标签之后的第一个帧头，或文件头就是帧头。
+    // 只认 11 bit 同步 + 合法版本/层/码率/采样率组合，ADTS（layer 位为 0）会被排除。
+    // 这条必须排在 HasForeignStrongSignature 之前：它把 ID3 当成"他族强签名"，
+    // 否则带 ID3 标签的 MP3 会被挡到扩展名兜底，无扩展名的样本直接 Unknown。
+    if (ProbeMpegAudioStream(header)) {
+        return model::ContainerFormat::MPEG_AUDIO;
     }
 
     // FLV: "FLV"
@@ -589,6 +639,16 @@ std::string FormatDetector::FormatName(model::ContainerFormat fmt) {
         return "ASF";
     case model::ContainerFormat::OGG:
         return "OGG";
+    case model::ContainerFormat::WAV:
+        return "WAV";
+    case model::ContainerFormat::FLAC:
+        return "FLAC";
+    case model::ContainerFormat::MPEG_AUDIO:
+        return "MPEG Audio";
+    case model::ContainerFormat::AIFF:
+        return "AIFF";
+    case model::ContainerFormat::CAF:
+        return "CAF";
     case model::ContainerFormat::MPEG_PS:
         return "MPEG-PS";
     case model::ContainerFormat::MXF:
@@ -626,6 +686,16 @@ std::string FormatDetector::FormatTitle(model::ContainerFormat fmt) {
         return "ASF/WMV 结构";
     case model::ContainerFormat::OGG:
         return "OGG 结构";
+    case model::ContainerFormat::WAV:
+        return "WAV (RIFF/WAVE) 结构";
+    case model::ContainerFormat::FLAC:
+        return "FLAC 元数据块结构";
+    case model::ContainerFormat::MPEG_AUDIO:
+        return "MPEG 音频帧结构";
+    case model::ContainerFormat::AIFF:
+        return "AIFF (IFF) 结构";
+    case model::ContainerFormat::CAF:
+        return "CAF (Core Audio) 结构";
     case model::ContainerFormat::MPEG_PS:
         return "MPEG-PS (Pack/PES) 结构";
     case model::ContainerFormat::MXF:
@@ -699,24 +769,32 @@ const std::vector<std::string>& FormatDetector::AudioExtensions() {
     // ExtensionTable()，这样扩展名识别与「打开媒体文件」过滤器都不会漏。
     // 顺序大致按使用频度排，方便对话框里靠前显示。
     static const std::vector<std::string> kAudio = {
-        "mp3",                           // 裸 MPEG-1/2 Layer III
-        "aac",                           // 裸 ADTS AAC
-        "wav",                           // RIFF/WAVE
-        "flac", "aif",   "aiff", "aifc", // AIFF 家族
-        "ac3",  "eac3",                  // Dolby Digital / Digital Plus 裸流
-        "dts",  "dtshd",                 // DTS 裸流
-        "caf",                           // Apple Core Audio Format
-        "wv",                            // WavPack
-        "ape",                           // Monkey's Audio
-        "tta",  "tak",                   // TTA / TAK 无损
-        "m4b",  "m4p",                   // 有声书 / DRM 标记的 AAC
-        "mp2",  "mp1",                   // 早期 MPEG 音频
-        "amr",  "awb",                   // AMR-NB / AMR-WB
-        "au",   "snd",                   // Sun/NeXT AU
-        "w64",                           // Sony Wave64
-        "dsf",  "dff",                   // DSD (DSD Stream File / DSDIFF)
+        "aac",          // 裸 ADTS AAC
+        "ac3", "eac3",  // Dolby Digital / Digital Plus 裸流
+        "dts", "dtshd", // DTS 裸流
+        "wv",           // WavPack
+        "ape",          // Monkey's Audio
+        "tta", "tak",   // TTA / TAK 无损
+        "m4b", "m4p",   // 有声书 / DRM 标记的 AAC
+        "amr", "awb",   // AMR-NB / AMR-WB
+        "au",  "snd",   // Sun/NeXT AU
+        "w64",          // Sony Wave64
+        "dsf", "dff",   // DSD (DSD Stream File / DSDIFF)
     };
     return kAudio;
+}
+
+const std::vector<std::string>& FormatDetector::SubtitleExtensions() {
+    // 只列 SubtitleAnalyzer 有专门整文件解析器的格式（SRT / WebVTT / ASS-SSA）。
+    // .sub 不收：它既可能是 MicroDVD 文本，也可能是 VobSub 的二进制图形字幕
+    // （通常还配一个 .idx），按文本字幕打开会得到乱码而不是内容。
+    static const std::vector<std::string> kSubtitle = {
+        "srt",
+        "vtt",
+        "ass",
+        "ssa",
+    };
+    return kSubtitle;
 }
 
 } // namespace videoeye

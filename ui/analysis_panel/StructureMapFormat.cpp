@@ -346,6 +346,13 @@ FormatProfile BuildFormatProfile(const model::ContainerStructureResult& result) 
     case CF::OGG:
     case CF::MPEG_PS:
     case CF::MXF:
+    // 纯音频容器同样是「块/帧顺序遍历」的结构：WAV/AIFF 的 chunk、
+    // CAF 的 chunk、FLAC 的 metadata block、MP3 的 tag + frame。
+    case CF::WAV:
+    case CF::FLAC:
+    case CF::MPEG_AUDIO:
+    case CF::AIFF:
+    case CF::CAF:
         AddLegacyFacts(profile, result);
         break;
     case CF::HLS:

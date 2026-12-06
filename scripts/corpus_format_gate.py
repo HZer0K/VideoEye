@@ -74,11 +74,16 @@ FORMAT_FAMILY = {
     "MPEG-TS": "ts", "MPEG-PS": "ps",
     "ASF": "asf", "OGG": "ogg", "MXF": "mxf",
     "Raw ES": "raw",
+    # 纯音频容器（WAV/FLAC/MPEG Audio/AIFF/CAF）：产品已有专用结构解析器，
+    # 归成同一个 audio 大类 —— 真值容器名可能写成 wav / flac / mp3 / aiff / caf
+    # 等不同形态，按大类放行可以避免每加一个真值容器就补一条白名单。
+    "WAV": "audio", "FLAC": "audio", "MPEG Audio": "audio",
+    "AIFF": "audio", "CAF": "audio",
     "HLS": "manifest", "DASH": "manifest",
     "Generic": "generic", "Unknown": "unknown",
 }
 
-DEFAULT_SOFT_ALLOWED = {"unknown", "generic", "raw", "manifest"}
+DEFAULT_SOFT_ALLOWED = {"unknown", "generic", "raw", "manifest", "audio"}
 
 # 软组里需要放宽的族（都是「真值容器与产品大类本来就有交集」的合法情况）：
 #   image  —— HEIF/AVIF 是 ISOBMFF 盒结构，判 MP4/MOV 合法；个别 WebP 落在 WebM。
@@ -93,7 +98,7 @@ SOFT_ALLOWED = {
     "mpeg-video": {"raw", "ps", "unknown", "generic"},
     "m4v": {"isobmff", "raw", "ps", "unknown", "generic"},
     "rm": {"generic", "unknown", "avi"},
-    "raw-audio": {"raw", "isobmff", "unknown", "generic"},
+    "raw-audio": {"raw", "isobmff", "unknown", "generic", "audio"},
     # 下面三类是「真值容器与产品大类本来就有交集」的另一种形态：文件本身没有
     # 可识别魔数，Detect() 退回扩展名兜底（.mpg / .mp4 / .asf），于是落在 PS /
     # ISOBMFF / ASF 大类。它们不是探测错误，是兜底口径，单独列明免得以后被

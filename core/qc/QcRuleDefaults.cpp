@@ -322,6 +322,142 @@ std::vector<QcRule> DefaultQcRules() {
         QcRuleOp::NonZero, 0.0, "", "只扫描了文件的前一部分，End Code / 时间戳回退等结论只代表已扫描的部分。",
         "文件极大时才出现；需要完整结论时用正常封装的素材复核。");
 
+    // ---- 纯音频容器 WAV / FLAC / MPEG Audio / AIFF / CAF ----
+    //
+    // 这一组的前提同样是 container_diagnostics 里对应 analyzed=true。事实来自
+    // AudioStructureAnalyzer 的块/帧级扫描，与 FFmpeg demux 独立：纯音频容器的
+    // 结构约束很弱（尤其 MP3 没有索引），"能播"并不能说明"结构完整"。
+
+    // WAV：fmt / data 的必需性、块对齐、RF64 扩展。
+    add("container.wav.riff_size_exceeds_file", "WAV RIFF 声明长度超过文件大小", IssueCategory::Container,
+        IssueSeverity::Error, QcRuleOp::NonZero, 0.0, "",
+        "顶级 RIFF 声明的长度超过文件实际大小，文件被截断（录制中断 / 下载不全）。",
+        "确认源文件完整性；只缺末尾时重新封装即可。");
+
+    add("container.wav.missing_fmt", "WAV 缺少 fmt 块", IssueCategory::Container, IssueSeverity::Critical,
+        QcRuleOp::NonZero, 0.0, "", "没有 fmt 块（或长度不足 16 字节），无法从容器得到编码、声道、采样率与位深。",
+        "重新封装写入标准 fmt 块；确认源文件不是被手工裁剪的。");
+
+    add("container.wav.missing_data", "WAV 缺少音频数据", IssueCategory::Container, IssueSeverity::Critical,
+        QcRuleOp::NonZero, 0.0, "", "没有 data 块或 data 块长度为 0，文件里没有可播放的音频采样。",
+        "确认源文件完整；录制中断的文件需要重新获取。");
+
+    add("container.wav.invalid_fmt", "WAV fmt 参数无效", IssueCategory::Container, IssueSeverity::Error,
+        QcRuleOp::NonZero, 0.0, "", "fmt 块存在，但格式标签/声道/采样率不可用，解码器无法建立正确的音频参数。",
+        "重新封装或转码；核对写文件工具是否按 WAVEFORMATEX 正确填写。");
+
+    add("container.wav.data_not_block_aligned", "WAV 数据长度未按 blockAlign 对齐", IssueCategory::Container,
+        IssueSeverity::Warning, QcRuleOp::NonZero, 0.0, "字节",
+        "data 块长度不是 blockAlign 的整数倍，末尾多出零头。通常是文件被裁剪，或复用器按错误的对齐写出。",
+        "确认文件完整；需要交付时重新封装。");
+
+    add("container.wav.rf64_missing_ds64", "RF64 缺少 ds64 块", IssueCategory::Container, IssueSeverity::Warning,
+        QcRuleOp::NonZero, 0.0, "",
+        "RF64/BW64 是超过 4 GB 的 WAV 变体，真实长度与采样数写在 ds64 块里；缺少它时按 32 位长度读取会截断音频。",
+        "用支持 RF64 的复用器重新写出：ffmpeg -i 输入.wav -c copy 输出.wav");
+
+    add("container.wav.truncated_chunks", "WAV 块被截断", IssueCategory::Container, IssueSeverity::Warning,
+        QcRuleOp::NonZero, 0.0, "个", "有 RIFF 块声明的长度越过文件末尾，块数据不完整（通常影响末尾的 data）。",
+        "确认文件来源完整；重新封装修复。");
+
+    add("container.wav.scan_incomplete", "WAV 体检未扫完", IssueCategory::Container, IssueSeverity::Info,
+        QcRuleOp::NonZero, 0.0, "", "块数达到防御性上限，体检提前结束；结论只代表已扫描的块。",
+        "文件极大或高度畸形时才出现；用正常封装的素材复核。");
+
+    // FLAC：元数据块链与 STREAMINFO 的必填字段。
+    add("container.flac.metadata_truncated", "FLAC 元数据块被截断", IssueCategory::Container, IssueSeverity::Error,
+        QcRuleOp::NonZero, 0.0, "", "有元数据块声明的长度越过文件末尾，文件被截断或块长度写坏。",
+        "确认文件完整；用 flac/ffmpeg 重新封装。");
+
+    add("container.flac.md5_missing", "FLAC 缺少音频 MD5", IssueCategory::Container, IssueSeverity::Info,
+        QcRuleOp::NonZero, 0.0, "",
+        "STREAMINFO 的 16 字节 MD5 全为 0：编码器没有写入音频校验和，无法校验解码后的采样是否与编码时一致。",
+        "用 flac 重新编码（默认写 MD5）；若源头是流式输出，转成文件后再校验。");
+
+    add("container.flac.block_size_invalid", "FLAC 块大小字段无效", IssueCategory::Container, IssueSeverity::Warning,
+        QcRuleOp::NonZero, 0.0, "", "STREAMINFO 的 min/max block size 为 0 或 min > max，解码器行为不可预期。",
+        "重新编码；确认写 STREAMINFO 的工具符合规范。");
+
+    add("container.flac.total_samples_zero", "FLAC 总样本数为 0", IssueCategory::Container, IssueSeverity::Info,
+        QcRuleOp::NonZero, 0.0, "", "STREAMINFO 没有回填总样本数，时长未知，进度条与 seek 只能靠扫描估算。",
+        "把流式输出落成完整文件；或用 flac 重新封装回填长度。");
+
+    add("container.flac.scan_incomplete", "FLAC 体检未扫完", IssueCategory::Container, IssueSeverity::Info,
+        QcRuleOp::NonZero, 0.0, "", "元数据块达到上限或中途被截断，体检提前结束。",
+        "文件极大或畸形时才出现；用正常封装的素材复核。");
+
+    // MPEG Audio（MP1/MP2/MP3）：无索引，靠帧序列与 VBR 头对账。
+    add("container.mpeg_audio.resyncs", "MPEG 音频重新同步", IssueCategory::Container, IssueSeverity::Warning,
+        QcRuleOp::NonZero, 0.0, "次", "找到音频帧之后又失去同步并重新对齐，说明中间有丢帧、拼接错位或垃圾字节混入。",
+        "检查录制/拼接链路；需要可分发时重新编码或重新封装。");
+
+    add("container.mpeg_audio.truncated_frame", "MPEG 音频帧被截断", IssueCategory::Container, IssueSeverity::Warning,
+        QcRuleOp::NonZero, 0.0, "", "最后一帧的长度越过文件末尾，文件被截断（下载不全 / 录制中断），末尾采样缺失。",
+        "确认源文件完整；重新获取或转码。");
+
+    add("container.mpeg_audio.leading_junk", "MPEG 音频首帧前有非帧数据", IssueCategory::Container, IssueSeverity::Info,
+        QcRuleOp::NonZero, 0.0, "字节",
+        "标签结束到第一个音频帧之间有多余字节。播放器通常能跳过，但严格校验的工具会当成损坏。",
+        "重新封装/重新写标签；确认拼接脚本没有残留旧标签。");
+
+    add("container.mpeg_audio.vbr_frame_count_mismatch", "MPEG 音频 VBR 帧数不符", IssueCategory::Container,
+        IssueSeverity::Warning, QcRuleOp::NonZero, 0.0, "帧",
+        "VBR 头（Xing/Info/VBRI）声明的帧数与实际扫描到的帧数相差超过 1。头部按完整文件写，"
+        "对不上说明文件在写入后被裁剪或拼接。",
+        "确认文件完整；重新转码或重新封装让头部按实际帧数重写。");
+
+    add("container.mpeg_audio.scan_incomplete", "MPEG 音频体检未扫完", IssueCategory::Container, IssueSeverity::Info,
+        QcRuleOp::NonZero, 0.0, "",
+        "只扫描了文件的一部分（帧数/字节预算或中途失去同步），帧数与 VBR 对账只代表已扫描窗口。",
+        "文件很大时才出现；用完整扫描复核。");
+
+    // AIFF / AIFC：COMM 与 SSND 是仅有的两个必需块。
+    add("container.aiff.missing_comm", "AIFF 缺少 COMM 块", IssueCategory::Container, IssueSeverity::Critical,
+        QcRuleOp::NonZero, 0.0, "", "没有 COMM 块，无法得到声道、采样率、位深与采样帧数。",
+        "重新封装写入 COMM；确认文件不是被手工裁剪的。");
+
+    add("container.aiff.missing_ssnd", "AIFF 缺少 SSND 音频数据", IssueCategory::Container, IssueSeverity::Critical,
+        QcRuleOp::NonZero, 0.0, "", "没有 SSND 块，文件里没有可播放的音频采样。",
+        "确认源文件完整；录制中断的文件需要重新获取。");
+
+    add("container.aiff.invalid_comm", "AIFF COMM 参数无效", IssueCategory::Container, IssueSeverity::Error,
+        QcRuleOp::NonZero, 0.0, "", "COMM 存在但声道/采样率不可用（采样率是 80 位扩展精度浮点）。",
+        "重新封装或转码；核对写 AIFF 的工具。");
+
+    add("container.aiff.truncated_chunks", "AIFF 块被截断", IssueCategory::Container, IssueSeverity::Warning,
+        QcRuleOp::NonZero, 0.0, "个", "有 IFF 块声明的长度越过文件末尾，块数据不完整（通常影响 SSND）。",
+        "确认文件来源完整；重新封装修复。");
+
+    add("container.aiff.scan_incomplete", "AIFF 体检未扫完", IssueCategory::Container, IssueSeverity::Info,
+        QcRuleOp::NonZero, 0.0, "", "块数达到防御性上限，体检提前结束；结论只代表已扫描的块。",
+        "文件极大或畸形时才出现；用正常封装的素材复核。");
+
+    // CAF：desc / data 必需，data 按 bytesPerPacket 分包。
+    add("container.caf.missing_desc", "CAF 缺少 desc 块", IssueCategory::Container, IssueSeverity::Critical,
+        QcRuleOp::NonZero, 0.0, "", "没有 desc 块，无法得到格式、声道、采样率与位深。",
+        "重新封装写入 desc；确认文件不是被手工裁剪的。");
+
+    add("container.caf.missing_data", "CAF 缺少音频数据", IssueCategory::Container, IssueSeverity::Critical,
+        QcRuleOp::NonZero, 0.0, "", "没有 data 块或 data 块长度为 0，文件里没有可播放的音频采样。",
+        "确认源文件完整；录制中断的文件需要重新获取。");
+
+    add("container.caf.invalid_desc", "CAF desc 参数无效", IssueCategory::Container, IssueSeverity::Error,
+        QcRuleOp::NonZero, 0.0, "", "desc 存在但声道/采样率不可用（采样率是 64 位浮点）。",
+        "重新封装或转码；核对写 CAF 的工具。");
+
+    add("container.caf.data_not_packet_aligned", "CAF 数据长度未按包对齐", IssueCategory::Container,
+        IssueSeverity::Warning, QcRuleOp::NonZero, 0.0, "字节",
+        "data 块长度不是 bytesPerPacket 的整数倍，末尾多出零头。通常是文件被裁剪，或包表与实际数据不一致。",
+        "确认文件完整；需要交付时重新封装。");
+
+    add("container.caf.truncated_chunks", "CAF chunk 被截断", IssueCategory::Container, IssueSeverity::Warning,
+        QcRuleOp::NonZero, 0.0, "个", "有 CAF chunk 声明的长度越过文件末尾，chunk 数据不完整。",
+        "确认文件来源完整；重新封装修复。");
+
+    add("container.caf.scan_incomplete", "CAF 体检未扫完", IssueCategory::Container, IssueSeverity::Info,
+        QcRuleOp::NonZero, 0.0, "", "chunk 数达到防御性上限，体检提前结束；结论只代表已扫描的块。",
+        "文件极大或畸形时才出现；用正常封装的素材复核。");
+
     // ---- MP4/fMP4 容器一致性（core/analysis/container/Mp4SampleTableAnalyzer.h，走自研 IsobmffParser）----
     // 这些规则只决定"是否上报 / 以什么级别上报"，问题本身（含具体样本号、偏移、分片号）
     // 由分析器给出；级别取「规则级别」与「分析器级别」中更严重的一侧，

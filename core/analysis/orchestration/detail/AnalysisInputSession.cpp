@@ -15,6 +15,7 @@ extern "C" {
 // 具体分析器只出现在这里: 它们是本 cpp 的执行者，不进会话的公开头 ——
 // 改一个分析器不该让所有 include 了 AnalysisInputSession.h 的地方重编。
 #include "core/analysis/container/AsfStructureAnalyzer.h"
+#include "core/analysis/container/AudioStructureAnalyzer.h"
 #include "core/analysis/container/AviStructureAnalyzer.h"
 #include "core/analysis/container/FlvStructureAnalyzer.h"
 #include "core/analysis/container/MkvContainerScanner.h"
@@ -262,6 +263,18 @@ void AnalysisInputSession::FillLegacyContainerFacts(model::AnalysisResult& resul
         opt.max_pages = 0; // 缺 EOS 只有扫到文件尾才能下结论
         OggStructureAnalyzer analyzer;
         ok = analyzer.Analyze(file_path_, structure, cancel_source_, opt);
+    } else if (fmt == "wav") {
+        // 纯音频容器：结构页与 QC 共用同一份解析器，所以这里也建树 ——
+        // 树的节点上限是 256，音频块数不会像 movi 那样失控。
+        ok = AudioStructureAnalyzer::AnalyzeWave(file_path_, structure, cancel_source_);
+    } else if (fmt == "flac") {
+        ok = AudioStructureAnalyzer::AnalyzeFlac(file_path_, structure, cancel_source_);
+    } else if (fmt == "mp3") {
+        ok = AudioStructureAnalyzer::AnalyzeMpegAudio(file_path_, structure, cancel_source_);
+    } else if (fmt == "aiff") {
+        ok = AudioStructureAnalyzer::AnalyzeAiff(file_path_, structure, cancel_source_);
+    } else if (fmt == "caf") {
+        ok = AudioStructureAnalyzer::AnalyzeCaf(file_path_, structure, cancel_source_);
     } else if (fmt.rfind("matroska", 0) == 0 || fmt == "webm") {
         // MKV/WebM：用只读元素头的顺序扫描器（内存 O(1)），**不是** EbmlAnalyzer。
         // EbmlAnalyzer 要为结构页建整棵树，长片必然撞节点上限并整份判失败；

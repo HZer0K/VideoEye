@@ -94,13 +94,14 @@ const std::vector<ExtensionFamily>& Families() {
         // mp1/mp2/mp3 共用一个解复用器，iformat 名是 "mp3"。
         {"mp3", {"mp3", "mp2", "mp1"}},
         {"flac", {"flac"}},
-        {"wav", {"wav"}},
+        {"wav", {"wav", "wave"}},
         {"ac3", {"ac3"}},
         {"eac3", {"eac3"}},
         {"dts", {"dts"}},
         {"ape", {"ape"}},
         {"amr", {"amr"}},
-        {"aiff", {"aiff", "aif"}},
+        {"aiff", {"aiff", "aif", "aifc"}},
+        {"caf", {"caf"}},
         {"hls", {"m3u8", "m3u"}},
         {"dash", {"mpd"}},
     };

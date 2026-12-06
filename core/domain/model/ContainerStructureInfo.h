@@ -28,6 +28,14 @@ enum class ContainerFormat {
     MPEG_TS,
     ASF,
     OGG,
+    // 纯音频容器：文件级结构解析见 core/analysis/container/AudioStructureAnalyzer.h。
+    // 以前这些格式全部回退 FFmpeg 通用分析，结构页只有一行综合信息；现在按各自的
+    // 块/帧/标签结构出树。注意 Ogg FLAC、MP4 里的 FLAC 不在这里，仍走原容器解析器。
+    WAV,        // RIFF/WAVE（含 RF64 / BW64 大文件变体）
+    FLAC,       // 原生 "fLaC" 流（STREAMINFO + METADATA_BLOCK 链）
+    MPEG_AUDIO, // MP1/MP2/MP3 裸流（ID3v2 标签 + 连续 MPEG 音频帧）
+    AIFF,       // IFF/AIFF 与 AIFC（FORM + COMM/SSND）
+    CAF,        // Apple Core Audio Format（caff + desc/data/info）
     // MPEG-PS（.mpg/.vob/.m2p）：与 TS 同属 MPEG-2 System，但容器结构完全不同
     // （pack header + PES，没有固定包长、没有 PSI）。
     MPEG_PS,

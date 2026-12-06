@@ -110,6 +110,18 @@ CheckMxfContainerRules(const model::QcRule& rule, const model::AnalysisResult& r
 // MPEG-PS：时间戳单调性、流映射对账（不判 End Code，政策见 CheckPsContainer.cpp 顶部）
 std::vector<model::DiagnosticIssue>
 CheckPsContainerRules(const model::QcRule& rule, const model::AnalysisResult& result, const IssueFactory& make_issue);
+// 纯音频容器：WAV / FLAC / MPEG Audio / AIFF / CAF（读 AnalysisResult::container_diagnostics）
+std::vector<model::DiagnosticIssue>
+CheckWavContainerRules(const model::QcRule& rule, const model::AnalysisResult& result, const IssueFactory& make_issue);
+std::vector<model::DiagnosticIssue>
+CheckFlacContainerRules(const model::QcRule& rule, const model::AnalysisResult& result, const IssueFactory& make_issue);
+std::vector<model::DiagnosticIssue> CheckMpegAudioContainerRules(const model::QcRule& rule,
+                                                                 const model::AnalysisResult& result,
+                                                                 const IssueFactory& make_issue);
+std::vector<model::DiagnosticIssue>
+CheckAiffContainerRules(const model::QcRule& rule, const model::AnalysisResult& result, const IssueFactory& make_issue);
+std::vector<model::DiagnosticIssue>
+CheckCafContainerRules(const model::QcRule& rule, const model::AnalysisResult& result, const IssueFactory& make_issue);
 std::vector<model::DiagnosticIssue> CheckVideoRules(const model::QcRule& rule, const model::AnalysisResult& result,
                                                     const IssueFactory& make_issue);
 std::vector<model::DiagnosticIssue> CheckAudioRules(const model::QcRule& rule, const model::AnalysisResult& result,

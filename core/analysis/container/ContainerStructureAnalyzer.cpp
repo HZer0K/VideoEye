@@ -1,5 +1,6 @@
 #include "core/analysis/container/ContainerStructureAnalyzer.h"
 #include "core/analysis/container/AsfStructureAnalyzer.h"
+#include "core/analysis/container/AudioStructureAnalyzer.h"
 #include "core/analysis/container/AviStructureAnalyzer.h"
 #include "core/analysis/container/EbmlAnalyzer.h"
 #include "core/analysis/container/FlvStructureAnalyzer.h"
@@ -421,6 +422,46 @@ bool ContainerStructureAnalyzer::Analyze(const std::string& file_path, model::Co
         if (infrastructure::Checkpoint(cancel.get()))
             return MarkCancelled(result);
         LOG_WARN("OGG 专用解析器失败, 回退到 FFmpeg");
+        return AnalyzeWithFFmpeg(file_path, result, cancel);
+    }
+    case model::ContainerFormat::WAV: {
+        if (AudioStructureAnalyzer::AnalyzeWave(file_path, result, cancel.get()))
+            return true;
+        if (infrastructure::Checkpoint(cancel.get()))
+            return MarkCancelled(result);
+        LOG_WARN("WAV 专用解析器失败, 回退到 FFmpeg");
+        return AnalyzeWithFFmpeg(file_path, result, cancel);
+    }
+    case model::ContainerFormat::FLAC: {
+        if (AudioStructureAnalyzer::AnalyzeFlac(file_path, result, cancel.get()))
+            return true;
+        if (infrastructure::Checkpoint(cancel.get()))
+            return MarkCancelled(result);
+        LOG_WARN("FLAC 专用解析器失败, 回退到 FFmpeg");
+        return AnalyzeWithFFmpeg(file_path, result, cancel);
+    }
+    case model::ContainerFormat::MPEG_AUDIO: {
+        if (AudioStructureAnalyzer::AnalyzeMpegAudio(file_path, result, cancel.get()))
+            return true;
+        if (infrastructure::Checkpoint(cancel.get()))
+            return MarkCancelled(result);
+        LOG_WARN("MPEG 音频专用解析器失败, 回退到 FFmpeg");
+        return AnalyzeWithFFmpeg(file_path, result, cancel);
+    }
+    case model::ContainerFormat::AIFF: {
+        if (AudioStructureAnalyzer::AnalyzeAiff(file_path, result, cancel.get()))
+            return true;
+        if (infrastructure::Checkpoint(cancel.get()))
+            return MarkCancelled(result);
+        LOG_WARN("AIFF 专用解析器失败, 回退到 FFmpeg");
+        return AnalyzeWithFFmpeg(file_path, result, cancel);
+    }
+    case model::ContainerFormat::CAF: {
+        if (AudioStructureAnalyzer::AnalyzeCaf(file_path, result, cancel.get()))
+            return true;
+        if (infrastructure::Checkpoint(cancel.get()))
+            return MarkCancelled(result);
+        LOG_WARN("CAF 专用解析器失败, 回退到 FFmpeg");
         return AnalyzeWithFFmpeg(file_path, result, cancel);
     }
     case model::ContainerFormat::MPEG_PS: {

@@ -1,6 +1,7 @@
 #pragma once
 
-// AVI / FLV / ASF / OGG / MKV / MXF / MPEG-PS 的容器级体检事实。
+// AVI / FLV / ASF / OGG / MKV / MXF / MPEG-PS / WAV / FLAC / MPEG Audio / AIFF / CAF
+// 的容器级体检事实。
 //
 // 为什么单独成一个值对象（与 TransportStreamInfo 同样的理由）：
 //   * 容器结构页要的是整棵树，QC 只要十来个计数；
@@ -220,6 +221,123 @@ struct MpegPsDiagnostics {
     uint64_t declared_but_missing_streams = 0;
 };
 
+// WAV / RIFF-WAVE 的文件级事实（WavDiagnostics）。
+//
+// 口径：`scan_complete=false` 表示撞到块数上限（防御性预算），此时"没有截断
+// 块"不代表整个文件没问题。`truncated` 表示至少有一个块声明长度越过文件末尾。
+struct WavDiagnostics {
+    bool analyzed = false;
+    bool scan_complete = true;
+    bool truncated = false;
+    uint64_t file_size = 0;
+
+    bool is_rf64 = false; // RF64 / BW64（>4 GB 变体）
+    bool has_ds64 = false;
+    bool riff_size_exceeds_file = false;
+    uint64_t truncated_chunks = 0;
+
+    bool has_fmt = false;
+    bool has_data = false;
+    // fmt 块存在且字段可用（声道/采样率/格式标签都不是 0）。
+    bool fmt_valid = false;
+    uint16_t audio_format = 0;
+    uint32_t channels = 0;
+    uint32_t sample_rate = 0;
+    uint32_t bits_per_sample = 0;
+    uint32_t block_align = 0;
+    uint64_t data_bytes = 0;
+    uint64_t fact_samples = 0;
+};
+
+// 原生 FLAC（"fLaC" + METADATA_BLOCK 链）的文件级事实。
+struct FlacDiagnostics {
+    bool analyzed = false;
+    bool scan_complete = true;
+    bool truncated = false; // 元数据块声明长度越过文件末尾
+    uint64_t file_size = 0;
+    uint64_t block_count = 0;
+
+    bool has_streaminfo = false;
+    uint32_t sample_rate = 0;
+    uint32_t channels = 0;
+    uint32_t bits_per_sample = 0;
+    uint32_t min_block = 0;
+    uint32_t max_block = 0;
+    uint64_t total_samples = 0;
+    // STREAMINFO 的 16 字节 MD5 全零：编码器没有写入音频校验和。
+    bool streaminfo_md5_zero = false;
+};
+
+// MP1/MP2/MP3 裸流的文件级事实。
+//
+// `scan_complete=false` 有两种来源：帧数/字节预算（超大文件）与中途找不到
+// 下一个合法帧头（尾部损坏）。此时"帧数相符"这类结论只代表已扫描窗口。
+struct MpegAudioDiagnostics {
+    bool analyzed = false;
+    bool scan_complete = true;
+    bool truncated = false; // 最后一帧越过文件末尾
+    uint64_t file_size = 0;
+
+    uint64_t id3v2_tags = 0;
+    bool id3v1_present = false;
+    // ID3v2 标签结束到第一个音频帧之间的字节数（无标签时是文件开头到首帧）。
+    uint64_t leading_bytes = 0;
+
+    uint64_t frames = 0;
+    uint64_t resyncs = 0; // 已找到帧之后的重同步次数（首帧前偏移记在 leading_bytes）
+    uint64_t audio_bytes = 0;
+
+    uint32_t sample_rate = 0;
+    uint32_t channels = 0;
+    uint32_t bitrate_kbps = 0; // 首帧码率
+    int mpeg_version = 0;      // 1 / 2 / 25
+    int layer = 0;             // 1 / 2 / 3
+
+    bool vbr_header = false; // Xing / Info / VBRI
+    uint32_t vbr_declared_frames = 0;
+};
+
+// AIFF / AIFC（IFF FORM）的文件级事实。
+struct AiffDiagnostics {
+    bool analyzed = false;
+    bool scan_complete = true;
+    bool truncated = false;
+    uint64_t file_size = 0;
+    uint64_t chunks = 0;
+    uint64_t truncated_chunks = 0;
+
+    bool has_comm = false;
+    bool has_ssnd = false;
+    // COMM 存在且声道/采样率有效（80 位扩展精度能解出有限正数）。
+    bool comm_valid = false;
+    uint32_t channels = 0;
+    uint32_t sample_frames = 0;
+    uint32_t bits_per_sample = 0;
+    double sample_rate = 0.0;
+    uint64_t sound_bytes = 0;
+};
+
+// CAF（Apple Core Audio Format）的文件级事实。
+struct CafDiagnostics {
+    bool analyzed = false;
+    bool scan_complete = true;
+    bool truncated = false;
+    uint64_t file_size = 0;
+    uint64_t chunks = 0;
+    uint64_t truncated_chunks = 0;
+
+    bool has_desc = false;
+    bool has_data = false;
+    bool desc_valid = false;
+    double sample_rate = 0.0;
+    uint32_t channels = 0;
+    uint32_t bits_per_channel = 0;
+    uint32_t bytes_per_packet = 0;
+    uint32_t frames_per_packet = 0;
+    uint64_t data_bytes = 0;
+    uint64_t valid_frames = 0;
+};
+
 struct ContainerDiagnosticsInfo {
     AviDiagnostics avi;
     FlvDiagnostics flv;
@@ -228,6 +346,11 @@ struct ContainerDiagnosticsInfo {
     MkvDiagnostics mkv;
     MxfDiagnostics mxf;
     MpegPsDiagnostics mpeg_ps;
+    WavDiagnostics wav;
+    FlacDiagnostics flac;
+    MpegAudioDiagnostics mpeg_audio;
+    AiffDiagnostics aiff;
+    CafDiagnostics caf;
 };
 
 } // namespace model

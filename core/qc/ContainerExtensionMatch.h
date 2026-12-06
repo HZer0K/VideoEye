@@ -85,7 +85,11 @@ inline const std::multimap<std::string, std::string>& ExtensionAliasMap() {
         {"mp2", "mp3"},
         {"mp1", "mp3"},
         // --- 其它常见别名 ---
+        // .aif / .aifc 都是 AIFF 家族，FFmpeg 的解复用器名统一是 "aiff"。
         {"aif", "aiff"},
+        {"aifc", "aiff"},
+        // .wave 是 RIFF/WAVE 的完整写法，解复用器名仍是 "wav"。
+        {"wave", "wav"},
         // --- RealMedia 家族：解复用器名是 "rm"，.rmvb 是同一种容器 ---
         {"rmvb", "rm"},
         {"png", "png_pipe"},

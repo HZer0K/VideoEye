@@ -42,14 +42,24 @@ public:
     /// 流媒体清单扩展名（m3u8/m3u/mpd）
     static const std::vector<std::string>& ManifestExtensions();
 
-    /// 纯音频容器/编码扩展名（无点、小写）。
+    /// 纯音频编码扩展名（无点、小写）。
     ///
-    /// 这些格式在解析层走 FFmpeg 通用路径（没有专用容器解析器，所以不进
-    /// `扩展名 -> 容器格式` 表），但用户显然认为它们是"媒体文件"：
-    /// flac / aiff / ac3 / eac3 / dts / caf / wv / ape 早就能打开、探测、解码，
-    /// 只是「打开媒体文件」对话框的过滤器漏了它们 —— 用户得切到"所有文件"才能选，
-    /// 效果等同于"不支持"。
+    /// 只列**没有专用容器解析器**的格式：它们在解析层走 FFmpeg 通用路径，
+    /// 所以不进 `扩展名 -> 容器格式` 表；但用户显然认为它们是"媒体文件"，
+    /// 「打开媒体文件」对话框的过滤器不能漏（否则得切到"所有文件"才能选，
+    /// 效果等同于"不支持"）。
+    ///
+    /// 反例：wav / flac / mp3 / aiff / caf 已有 AudioStructureAnalyzer 结构解析，
+    /// 登记在 ExtensionTable() 里，走 MediaExtensions() —— 不要再抄进这里。
     static const std::vector<std::string>& AudioExtensions();
+
+    /// 纯文本字幕文件扩展名（无点、小写）。
+    ///
+    /// 与 AudioExtensions() 同一类：没有专用容器解析器（走 FFmpeg 通用解复用 +
+    /// SubtitleAnalyzer 的整文件重解析），所以不进 `扩展名 -> 容器格式` 表 ——
+    /// 进了会让 container.extension_mismatch 这类按容器名对账的规则对字幕文件
+    /// 误报。但「打开媒体文件」对话框必须能看见它们，否则等同不支持。
+    static const std::vector<std::string>& SubtitleExtensions();
 };
 
 } // namespace videoeye

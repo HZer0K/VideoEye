@@ -138,6 +138,15 @@ TEST(FormatDetectorTest, fallsBackToExtensionForNewFormats) {
         {"clip.av1", videoeye::model::ContainerFormat::RAW_ES},
         {"clip.m3u8", videoeye::model::ContainerFormat::HLS},
         {"clip.mpd", videoeye::model::ContainerFormat::DASH},
+        // 纯音频容器：专用解析器接管之后，扩展名兜底必须能正确分发
+        {"clip.wav", videoeye::model::ContainerFormat::WAV},
+        {"clip.wave", videoeye::model::ContainerFormat::WAV},
+        {"clip.flac", videoeye::model::ContainerFormat::FLAC},
+        {"clip.mp3", videoeye::model::ContainerFormat::MPEG_AUDIO},
+        {"clip.mp2", videoeye::model::ContainerFormat::MPEG_AUDIO},
+        {"clip.aiff", videoeye::model::ContainerFormat::AIFF},
+        {"clip.aifc", videoeye::model::ContainerFormat::AIFF},
+        {"clip.caf", videoeye::model::ContainerFormat::CAF},
     };
 
     for (const auto& c : cases) {
@@ -263,6 +272,49 @@ TEST(FormatDetectorMagicTest, detectsRemainingStrongSignatures) {
         ASSERT_FALSE(path.isEmpty()) << c.note;
         EXPECT_EQ(c.expected, videoeye::FormatDetector::Detect(path.toStdString())) << c.note;
     }
+}
+
+// ---------------------------------------------------------------------------
+// 纯音频容器：WAV / FLAC / MPEG Audio / AIFF / CAF
+// ---------------------------------------------------------------------------
+
+TEST(FormatDetectorMagicTest, detectsAudioContainerSignatures) {
+    // MP3（带 ID3v2 标签）：标签长度 10 字节，跳过之后是一个 MPEG-1 Layer III 帧头
+    QByteArray id3_mp3("ID3");
+    id3_mp3.append(QByteArray::fromHex("0300000000000A")); // v2.3 / flags=0 / size=10
+    id3_mp3.append(QByteArray(10, '\0'));
+    id3_mp3.append(QByteArray::fromHex("FFFB9064")); // MPEG-1 Layer III, 128 kbps, 44.1 kHz
+
+    const struct {
+        QByteArray data;
+        videoeye::model::ContainerFormat expected;
+        const char* note;
+    } cases[] = {
+        {QByteArray::fromHex("524946460000000057415645"), videoeye::model::ContainerFormat::WAV, "RIFF/WAVE"},
+        {QByteArray::fromHex("52463634FFFFFFFF57415645"), videoeye::model::ContainerFormat::WAV, "RF64/WAVE"},
+        {QByteArray::fromHex("664C6143"), videoeye::model::ContainerFormat::FLAC, "fLaC"},
+        {QByteArray::fromHex("464F524D0000000041494646"), videoeye::model::ContainerFormat::AIFF, "FORM/AIFF"},
+        {QByteArray::fromHex("464F524D0000000041494643"), videoeye::model::ContainerFormat::AIFF, "FORM/AIFC"},
+        {QByteArray::fromHex("6361666600010000"), videoeye::model::ContainerFormat::CAF, "caff"},
+        {QByteArray::fromHex("FFFB9064"), videoeye::model::ContainerFormat::MPEG_AUDIO, "裸 MP3 帧头"},
+        {id3_mp3, videoeye::model::ContainerFormat::MPEG_AUDIO, "ID3v2 + MP3 帧"},
+    };
+
+    for (const auto& c : cases) {
+        QTemporaryFile file;
+        const QString path = WriteMagicSample(file, PadTo(c.data, 64));
+        ASSERT_FALSE(path.isEmpty()) << c.note;
+        EXPECT_EQ(c.expected, videoeye::FormatDetector::Detect(path.toStdString())) << c.note;
+    }
+}
+
+// ADTS 的 layer 位是 0，必须被 MPEG 音频探测排除（裸 AAC 仍走 FFmpeg 通用路径）。
+TEST(FormatDetectorMagicTest, adtsIsNotMistakenForMpegAudio) {
+    const QByteArray adts = QByteArray::fromHex("FFF1508000000000");
+    QTemporaryFile file;
+    const QString path = WriteMagicSample(file, PadTo(adts, 64));
+    ASSERT_FALSE(path.isEmpty());
+    EXPECT_NE(videoeye::model::ContainerFormat::MPEG_AUDIO, videoeye::FormatDetector::Detect(path.toStdString()));
 }
 
 // ---------------------------------------------------------------------------
@@ -468,21 +520,59 @@ TEST(FormatDetectorExtensionsTest, audioExtensionsCoverNonContainerAudioFormats)
     ASSERT_FALSE(audio.empty());
 
     const std::set<std::string> audio_set(audio.begin(), audio.end());
-    // 用户实测能正常打开/探测/解码、但以前在对话框里看不见的格式
-    const char* required[] = {"mp3", "aac", "wav", "flac", "aif", "aiff", "ac3", "eac3", "dts", "caf", "wv", "ape"};
+    // 仍走 FFmpeg 通用路径的纯音频格式
+    const char* required[] = {"aac", "ac3", "eac3", "dts", "wv", "ape"};
     for (const char* ext : required) {
         EXPECT_TRUE(audio_set.count(ext) > 0) << "「媒体文件」过滤器漏了 ." << ext;
     }
 
-    // 与容器表不能重复: 重复项会让过滤器里出现两次同样的模式
+    // 已经由 AudioStructureAnalyzer 接管的格式必须进容器表（MediaExtensions），
+    // 不能再留在 AudioExtensions —— 否则「打开媒体文件」过滤器里会出现两次。
     const auto& media = videoeye::FormatDetector::MediaExtensions();
     const std::set<std::string> media_set(media.begin(), media.end());
+    const char* moved_to_container[] = {"mp3", "mp2", "mp1", "wav", "wave", "flac", "aif", "aiff", "aifc", "caf"};
+    for (const char* ext : moved_to_container) {
+        EXPECT_TRUE(media_set.count(ext) > 0) << "." << ext << " 已有专用解析器，应登记进容器扩展名表";
+        EXPECT_EQ(0u, audio_set.count(ext)) << "." << ext << " 已在容器表里, 不该在 AudioExtensions 重复登记";
+    }
     for (const std::string& ext : audio) {
         EXPECT_EQ(0u, media_set.count(ext)) << "." << ext << " 已在容器表里, 不该在 AudioExtensions 重复登记";
     }
 
     // 格式: 无点、全小写（对话框模式是大小写敏感的）
     for (const std::string& ext : audio) {
+        EXPECT_EQ(std::string::npos, ext.find('.')) << ext;
+        for (const char c : ext) {
+            EXPECT_FALSE(c >= 'A' && c <= 'Z') << "扩展名必须小写: " << ext;
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 纯文本字幕扩展名: 与 AudioExtensions 同一类，不进容器表但对话框要能看见
+// ---------------------------------------------------------------------------
+TEST(FormatDetectorExtensionsTest, subtitleExtensionsCoverTextSubtitleFiles) {
+    const auto& subtitle = videoeye::FormatDetector::SubtitleExtensions();
+    ASSERT_FALSE(subtitle.empty());
+
+    const std::set<std::string> subtitle_set(subtitle.begin(), subtitle.end());
+    const char* required[] = {"srt", "vtt", "ass", "ssa"};
+    for (const char* ext : required) {
+        EXPECT_TRUE(subtitle_set.count(ext) > 0) << "「媒体文件」过滤器漏了 ." << ext;
+    }
+
+    // 与容器表、纯音频表都不能重复: 重复项会让过滤器里出现两次同样的模式
+    const auto& media = videoeye::FormatDetector::MediaExtensions();
+    const std::set<std::string> media_set(media.begin(), media.end());
+    const auto& audio = videoeye::FormatDetector::AudioExtensions();
+    const std::set<std::string> audio_set(audio.begin(), audio.end());
+    for (const std::string& ext : subtitle) {
+        EXPECT_EQ(0u, media_set.count(ext)) << "." << ext << " 已在容器表里, 不该在 SubtitleExtensions 重复登记";
+        EXPECT_EQ(0u, audio_set.count(ext)) << "." << ext << " 已在纯音频表里, 不该在 SubtitleExtensions 重复登记";
+    }
+
+    // 格式: 无点、全小写（对话框模式是大小写敏感的）
+    for (const std::string& ext : subtitle) {
         EXPECT_EQ(std::string::npos, ext.find('.')) << ext;
         for (const char c : ext) {
             EXPECT_FALSE(c >= 'A' && c <= 'Z') << "扩展名必须小写: " << ext;

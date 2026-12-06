@@ -1,9 +1,9 @@
-// 七个容器结构分析器的参数化健壮性测试
+// 十二个容器结构分析器的参数化健壮性测试
 //
-// Asf / Avi / Flv / Ogg / Ts / MpegPs / Mxf 七个 StructureAnalyzer 的接口完全一致：
-//     bool Analyze(const std::string& file_path, model::ContainerStructureResult& result);
-// 但此前一个单测都没有（见本地 2026-10-04 架构评审第 10 项）。
-// 这里用 TEST_P 把"七个分析器 × 三种输入"压成一个矩阵，覆盖的是最容易出错、
+// Asf / Avi / Flv / Ogg / Ts / MpegPs / Mxf 七个 StructureAnalyzer，加上
+// AudioStructureAnalyzer 的 WAV / FLAC / MPEG Audio / AIFF / CAF 五个入口，
+// 对外都是同一形态的 Analyze(file_path, result)。这里用 TEST_P 把
+// "十二个分析器 × 三种输入"压成一个矩阵，覆盖的是最容易出错、
 // 又最不依赖真实媒体文件的三类边界：
 //   1. 文件不存在   —— 必须返回 false 并给出统一的"无法打开文件"
 //   2. 魔数对不上   —— 必须返回 false 并给出非空错误说明（OGG 例外，见文末）
@@ -15,7 +15,9 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <atomic>
 #include <functional>
+#include <memory>
 #include <string>
 
 #include <QByteArray>
@@ -25,6 +27,7 @@
 #include <QTemporaryDir>
 
 #include "core/analysis/container/AsfStructureAnalyzer.h"
+#include "core/analysis/container/AudioStructureAnalyzer.h"
 #include "core/analysis/container/AviStructureAnalyzer.h"
 #include "core/analysis/container/FlvStructureAnalyzer.h"
 #include "core/analysis/container/Mp4BoxAnalyzer.h"
@@ -117,6 +120,44 @@ QByteArray MxfMinimal() {
     return QByteArray::fromHex("060E2B34020501010D01020101020100") + QByteArray(1, '\0');
 }
 
+// WAV: "RIFF" + size(0) + "WAVE"，没有任何子块（结构入口的最小合法形态）
+QByteArray WavMinimal() {
+    QByteArray b("RIFF");
+    b.append(QByteArray::fromHex("00000000"));
+    b.append("WAVE");
+    return b;
+}
+
+// FLAC: "fLaC" + STREAMINFO（last=1 + type=0 + len=34）+ 44.1 kHz / 2ch / 16 bit
+QByteArray FlacMinimal() {
+    QByteArray b("fLaC");
+    b.append(char(0x80));                    // last-metadata-block | type=0
+    b.append(QByteArray::fromHex("000022")); // 长度 34
+    b.append(QByteArray::fromHex("000000000000000000000AC443F000000000"
+                                 "00000000000000000000000000000000"));
+    return b;
+}
+
+// MP3: 一个 MPEG-1 Layer III / 128 kbps / 44.1 kHz 帧（417 字节，载荷全 0）
+QByteArray Mp3Minimal() {
+    QByteArray frame(417, '\0');
+    frame.replace(0, 4, QByteArray::fromHex("FFFB9064"));
+    return frame;
+}
+
+// AIFF: "FORM" + size(0) + "AIFF"，没有 COMM/SSND
+QByteArray AiffMinimal() {
+    QByteArray b("FORM");
+    b.append(QByteArray::fromHex("00000000"));
+    b.append("AIFF");
+    return b;
+}
+
+// CAF: "caff" + version(1) + flags(0)
+QByteArray CafMinimal() {
+    return QByteArray::fromHex("6361666600010000");
+}
+
 std::vector<AnalyzerCase> AllCases() {
     return {
         {"Asf",
@@ -154,6 +195,32 @@ std::vector<AnalyzerCase> AllCases() {
              return videoeye::MxfStructureAnalyzer().Analyze(p, r);
          },
          model::ContainerFormat::MXF, "MXF", MxfMinimal(), true},
+        // ---- 纯音频容器（AudioStructureAnalyzer）----
+        {"Wav",
+         [](const std::string& p, model::ContainerStructureResult& r) {
+             return videoeye::AudioStructureAnalyzer::AnalyzeWave(p, r);
+         },
+         model::ContainerFormat::WAV, "WAV", WavMinimal(), true},
+        {"Flac",
+         [](const std::string& p, model::ContainerStructureResult& r) {
+             return videoeye::AudioStructureAnalyzer::AnalyzeFlac(p, r);
+         },
+         model::ContainerFormat::FLAC, "FLAC", FlacMinimal(), true},
+        {"MpegAudio",
+         [](const std::string& p, model::ContainerStructureResult& r) {
+             return videoeye::AudioStructureAnalyzer::AnalyzeMpegAudio(p, r);
+         },
+         model::ContainerFormat::MPEG_AUDIO, "MPEG Audio", Mp3Minimal(), true},
+        {"Aiff",
+         [](const std::string& p, model::ContainerStructureResult& r) {
+             return videoeye::AudioStructureAnalyzer::AnalyzeAiff(p, r);
+         },
+         model::ContainerFormat::AIFF, "AIFF", AiffMinimal(), true},
+        {"Caf",
+         [](const std::string& p, model::ContainerStructureResult& r) {
+             return videoeye::AudioStructureAnalyzer::AnalyzeCaf(p, r);
+         },
+         model::ContainerFormat::CAF, "CAF", CafMinimal(), true},
     };
 }
 
@@ -247,6 +314,53 @@ TEST_P(MinimalValidTest, AcceptsAndFillsCoreFields) {
 }
 
 INSTANTIATE_TEST_SUITE_P(AllAnalyzers, MinimalValidTest, testing::ValuesIn(AllCases()), CaseName);
+
+// 纯音频解析器的取消契约：入口即取消时必须返回 false、不得产出半成品。
+// ContainerStructureAnalyzer 入口已有守卫，这里把五个新入口自身也钉住 ——
+// 它们的取消轮询在 chunk / block / frame 循环里，别让"还没进循环就取消"漏过去。
+TEST(AudioAnalyzerCancelTest, PreCancelledYieldsNoResult) {
+    using RunFn = std::function<bool(const std::string&, model::ContainerStructureResult&, const std::atomic<bool>*)>;
+    const struct {
+        const char* name;
+        QByteArray bytes;
+        RunFn run;
+    } cases[] = {
+        {"cancelled.wav", WavMinimal(),
+         [](const std::string& p, model::ContainerStructureResult& r, const std::atomic<bool>* c) {
+             return AudioStructureAnalyzer::AnalyzeWave(p, r, c);
+         }},
+        {"cancelled.flac", FlacMinimal(),
+         [](const std::string& p, model::ContainerStructureResult& r, const std::atomic<bool>* c) {
+             return AudioStructureAnalyzer::AnalyzeFlac(p, r, c);
+         }},
+        {"cancelled.mp3", Mp3Minimal(),
+         [](const std::string& p, model::ContainerStructureResult& r, const std::atomic<bool>* c) {
+             return AudioStructureAnalyzer::AnalyzeMpegAudio(p, r, c);
+         }},
+        {"cancelled.aiff", AiffMinimal(),
+         [](const std::string& p, model::ContainerStructureResult& r, const std::atomic<bool>* c) {
+             return AudioStructureAnalyzer::AnalyzeAiff(p, r, c);
+         }},
+        {"cancelled.caf", CafMinimal(),
+         [](const std::string& p, model::ContainerStructureResult& r, const std::atomic<bool>* c) {
+             return AudioStructureAnalyzer::AnalyzeCaf(p, r, c);
+         }},
+    };
+
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    auto cancel = std::make_shared<std::atomic<bool>>(true);
+    for (const auto& c : cases) {
+        const std::string path = WriteTemp(dir, c.name, c.bytes);
+        ASSERT_FALSE(path.empty()) << c.name;
+
+        model::ContainerStructureResult result;
+        EXPECT_FALSE(c.run(path, result, cancel.get())) << c.name;
+        EXPECT_FALSE(result.valid) << c.name;
+        EXPECT_TRUE(result.element_tree.empty()) << c.name;
+        EXPECT_EQ(result.error_message, "已取消") << c.name;
+    }
+}
 
 // OGG 是唯一不校验魔数的分析器：它会把任意字节当成"待重新同步的页流"，
 // 扫不到 OggS 就当 0 页正常返回。这是刻意的容错（Ogg 允许前置垃圾数据），
@@ -606,15 +720,22 @@ TEST(TsStructureDepthTest, ReportsScanTruncation) {
 namespace {
 
 const char* kContainerCorpusDir = VIDEOEYE_CONTAINER_CORPUS_DIR;
+const char* kAudioCorpusDir = VIDEOEYE_AUDIO_CORPUS_DIR;
 
 // 样本缺失时返回空串（GTEST_SKIP 不能在非 void 函数里用），由调用点决定跳过。
 // 它是 ffmpeg 生成的产物，没生成过的机器上不该 FAIL；生成过的机器上样本随仓库
 // 一起走，这里就是必跑的。
-std::string RealSample(const QString& name) {
-    const QString path = QDir(kContainerCorpusDir).filePath(name);
+std::string RealSampleIn(const char* dir, const QString& name) {
+    const QString path = QDir(dir).filePath(name);
     if (!QFileInfo::exists(path))
         return std::string();
     return path.toStdString();
+}
+std::string RealSample(const QString& name) {
+    return RealSampleIn(kContainerCorpusDir, name);
+}
+std::string RealAudioSample(const QString& name) {
+    return RealSampleIn(kAudioCorpusDir, name);
 }
 
 void SkipIfMissing(const std::string& path, const char* name) {
@@ -785,6 +906,105 @@ TEST(RealContainerSampleTest, RealFragmentedMp4ExposesMoofSamples) {
     EXPECT_TRUE(result.fragmented) << "真实 fMP4 的分片结构没有被识别";
     ASSERT_FALSE(result.fragments.empty()) << "moof/traf/trun 没有展开出样本";
     EXPECT_GT(result.fragments.front().sample_count, 0u);
+}
+
+// ===========================================================================
+// 纯音频容器的真实样本：逐块/逐帧算出来的数必须和 ffprobe 对得上
+// ===========================================================================
+
+TEST(RealAudioSampleTest, RealWaveExposesFmtAndDataChunks) {
+    const std::string path = RealAudioSample("real_pcm.wav");
+    SkipIfMissing(path, "real_pcm.wav");
+
+    model::ContainerStructureResult result;
+    ASSERT_TRUE(AudioStructureAnalyzer::AnalyzeWave(path, result)) << result.error_message;
+    EXPECT_TRUE(result.valid);
+    EXPECT_EQ(result.format, model::ContainerFormat::WAV);
+    ASSERT_EQ(result.streams.size(), 1u);
+    EXPECT_EQ(result.streams.front().codec, "PCM");
+    EXPECT_EQ(result.streams.front().details, "44100 Hz, 1 ch, 16 bit");
+
+    bool has_fmt = false;
+    bool has_data = false;
+    for (const model::ContainerElement& child : result.element_tree.front().children) {
+        has_fmt = has_fmt || child.name == "fmt ";
+        has_data = has_data || child.name == "data";
+    }
+    EXPECT_TRUE(has_fmt) << "WAV 结构树里没有 fmt 块";
+    EXPECT_TRUE(has_data) << "WAV 结构树里没有 data 块";
+    EXPECT_NE(result.summary.find("时长 00:01.000"), std::string::npos) << result.summary;
+
+    const model::WavDiagnostics& diag = result.diagnostics.wav;
+    EXPECT_TRUE(diag.analyzed);
+    EXPECT_TRUE(diag.scan_complete);
+    EXPECT_TRUE(diag.has_fmt);
+    EXPECT_TRUE(diag.has_data);
+    EXPECT_TRUE(diag.fmt_valid);
+    EXPECT_EQ(diag.audio_format, 1u);
+    EXPECT_EQ(diag.channels, 1u);
+    EXPECT_EQ(diag.sample_rate, 44100u);
+    EXPECT_EQ(diag.block_align, 2u);
+    EXPECT_EQ(diag.truncated_chunks, 0u);
+}
+
+TEST(RealAudioSampleTest, RealFlacStartsWithStreamInfoBlock) {
+    const std::string path = RealAudioSample("real_flac.flac");
+    SkipIfMissing(path, "real_flac.flac");
+
+    model::ContainerStructureResult result;
+    ASSERT_TRUE(AudioStructureAnalyzer::AnalyzeFlac(path, result)) << result.error_message;
+    EXPECT_TRUE(result.valid);
+    EXPECT_EQ(result.format, model::ContainerFormat::FLAC);
+    ASSERT_EQ(result.streams.size(), 1u);
+    EXPECT_EQ(result.streams.front().codec, "FLAC");
+    EXPECT_EQ(result.streams.front().details, "44100 Hz, 1 ch, 16 bit");
+
+    ASSERT_FALSE(result.element_tree.front().children.empty());
+    EXPECT_EQ(result.element_tree.front().children.front().name.rfind("STREAMINFO", 0), 0u)
+        << result.element_tree.front().children.front().name;
+    EXPECT_NE(result.summary.find("时长 00:01.000"), std::string::npos) << result.summary;
+
+    const model::FlacDiagnostics& diag = result.diagnostics.flac;
+    EXPECT_TRUE(diag.analyzed);
+    EXPECT_TRUE(diag.scan_complete);
+    EXPECT_TRUE(diag.has_streaminfo);
+    EXPECT_EQ(diag.sample_rate, 44100u);
+    EXPECT_EQ(diag.channels, 1u);
+    EXPECT_EQ(diag.bits_per_sample, 16u);
+    EXPECT_GT(diag.total_samples, 0u);
+    EXPECT_FALSE(diag.streaminfo_md5_zero);
+    EXPECT_FALSE(diag.truncated);
+}
+
+TEST(RealAudioSampleTest, RealMp3CountsFramesAndReadsStreamShape) {
+    const std::string path = RealAudioSample("real_mp3.mp3");
+    SkipIfMissing(path, "real_mp3.mp3");
+
+    model::ContainerStructureResult result;
+    ASSERT_TRUE(AudioStructureAnalyzer::AnalyzeMpegAudio(path, result)) << result.error_message;
+    EXPECT_TRUE(result.valid);
+    EXPECT_EQ(result.format, model::ContainerFormat::MPEG_AUDIO);
+    ASSERT_EQ(result.streams.size(), 1u);
+    EXPECT_EQ(result.streams.front().codec, "MPEG-1 Layer III (MP3)");
+    EXPECT_NE(result.streams.front().details.find("44100 Hz, 1 ch"), std::string::npos)
+        << result.streams.front().details;
+
+    const auto& children = result.element_tree.front().children;
+    const auto frames = std::count_if(children.begin(), children.end(), [](const model::ContainerElement& e) {
+        return e.type == "MPEG Frame" && e.name.rfind("Frame #", 0) == 0;
+    });
+    // 1.045 s / 1152 samples @ 44.1 kHz ≈ 40 帧
+    EXPECT_GT(frames, 20) << "真实 MP3 只定界出 " << frames << " 帧";
+
+    const model::MpegAudioDiagnostics& diag = result.diagnostics.mpeg_audio;
+    EXPECT_TRUE(diag.analyzed);
+    EXPECT_TRUE(diag.scan_complete);
+    EXPECT_GE(diag.frames, 20u);
+    EXPECT_EQ(diag.resyncs, 0u);
+    EXPECT_FALSE(diag.truncated);
+    EXPECT_EQ(diag.sample_rate, 44100u);
+    EXPECT_EQ(diag.channels, 1u);
+    EXPECT_EQ(diag.layer, 3);
 }
 
 // ===========================================================================

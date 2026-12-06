@@ -1189,6 +1189,17 @@ target_link_libraries(test_container_legacy_qc_rules PRIVATE VideoEyeQcRules)
 add_test(NAME ContainerLegacyQcRulesTests COMMAND test_container_legacy_qc_rules)
 
 # =================================================
+# 测试 19c-2：纯音频容器 QC 规则（container.wav/flac/mpeg_audio/aiff/caf.*）
+# 说明: 与 legacy 容器测试同构 —— 规则只读 AnalysisResult::container_diagnostics，
+#       样本手工构造，不需要真实音频资产。
+# =================================================
+videoeye_add_test(test_container_audio_qc_rules
+    unit/test_container_audio_qc_rules.cpp
+)
+target_link_libraries(test_container_audio_qc_rules PRIVATE VideoEyeQcRules)
+add_test(NAME ContainerAudioQcRulesTests COMMAND test_container_audio_qc_rules)
+
+# =================================================
 # 测试 19d：扩展名与实际容器不符（container.extension_mismatch）
 # 说明: 这条规则的判错方向是"对着正常文件报扩展名不符"，所以既要钉住别名表，
 #       也要钉住「FormatDetector 的扩展名表里每一条都被本测试登记过」。
@@ -2205,7 +2216,8 @@ target_link_libraries(test_container_structure_analyzers PRIVATE
 # 真实封装样本（tests/corpus/container/real_*.{ts,m2ts,avi,ogg}）的目录。
 # 上面那批畸形样本只能证明"解析器不崩"，证明不了"真实文件上算出来的数是对的"。
 target_compile_definitions(test_container_structure_analyzers PRIVATE
-    VIDEOEYE_CONTAINER_CORPUS_DIR="${CMAKE_CURRENT_SOURCE_DIR}/corpus/container")
+    VIDEOEYE_CONTAINER_CORPUS_DIR="${CMAKE_CURRENT_SOURCE_DIR}/corpus/container"
+    VIDEOEYE_AUDIO_CORPUS_DIR="${CMAKE_CURRENT_SOURCE_DIR}/corpus/audio")
 add_test(NAME ContainerStructureAnalyzerTests COMMAND test_container_structure_analyzers)
 # =================================================
 # 测试 34：ContainerStructureAnalyzer 四条分发路径的取消传播（复查 P2）

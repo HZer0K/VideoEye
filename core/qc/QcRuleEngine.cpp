@@ -232,6 +232,17 @@ std::vector<model::DiagnosticIssue> QcRuleEngine::CheckRule(const model::QcRule&
         return detail::CheckMxfContainerRules(rule, result, make_issue);
     if (id.rfind("container.ps.", 0) == 0)
         return detail::CheckPsContainerRules(rule, result, make_issue);
+    // 纯音频容器：同样走各自的事实摘要，必须排在 container. 兜底之前。
+    if (id.rfind("container.wav.", 0) == 0)
+        return detail::CheckWavContainerRules(rule, result, make_issue);
+    if (id.rfind("container.flac.", 0) == 0)
+        return detail::CheckFlacContainerRules(rule, result, make_issue);
+    if (id.rfind("container.mpeg_audio.", 0) == 0)
+        return detail::CheckMpegAudioContainerRules(rule, result, make_issue);
+    if (id.rfind("container.aiff.", 0) == 0)
+        return detail::CheckAiffContainerRules(rule, result, make_issue);
+    if (id.rfind("container.caf.", 0) == 0)
+        return detail::CheckCafContainerRules(rule, result, make_issue);
     // 注意顺序：container.ts. 必须排在下面那条 container. 兜底之前，
     // 否则会被 CheckContainerRules 抢走（它对不认识的 id 直接返回空，规则静默失效）。
     if (id.rfind("container.ts.", 0) == 0)

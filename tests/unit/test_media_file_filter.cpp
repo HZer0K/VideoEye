@@ -59,6 +59,15 @@ TEST(MediaFileFilter, includesStillAndAnimatedImageExtensions) {
     }
 }
 
+// 纯文本字幕文件同样走 FFmpeg 通用路径，不在容器扩展名表里；漏掉的话
+// SubtitleAnalyzer 明明能整文件解析，用户却在对话框里看不到 .srt/.vtt。
+TEST(MediaFileFilter, includesSubtitleExtensions) {
+    const QString media = FilterSection(0);
+    for (const char* ext : {"srt", "vtt", "ass", "ssa"}) {
+        EXPECT_TRUE(HasPattern(media, QString::fromLatin1(ext))) << "媒体文件过滤器缺少 *." << ext;
+    }
+}
+
 // 过滤器必须**真的从探测器派生**，而不是又手写一份清单。
 //
 // ⚠️ 这条用例的判别力有明确边界：它的期望值取自同一张扩展名表，所以"表里漏了某个
