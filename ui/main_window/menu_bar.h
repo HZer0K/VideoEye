@@ -41,6 +41,7 @@ struct MenuBarDeps {
     std::function<void()> open_image_sequence;
     std::function<void()> exit_app;
     std::function<void()> show_format_support;
+    std::function<void()> export_current_frame;
     std::function<void()> export_video_frames;
     std::function<void()> export_video;
     std::function<void()> export_audio;

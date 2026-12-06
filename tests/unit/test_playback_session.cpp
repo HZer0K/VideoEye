@@ -42,6 +42,17 @@ TEST(PlaybackSessionTest, SeekWithoutMediaIsNoop) {
     EXPECT_EQ(session.state(), PlayerState::Idle);
 }
 
+// 逐帧步进在没有媒体 / 没有视频轨时必须安全退出：它是键盘与按钮都会触发的路径，
+// 空转或起线程都会把"没打开文件就按键"变成异常行为。
+TEST(PlaybackSessionTest, StepFrameWithoutMediaIsNoop) {
+    PlaybackSession session;
+    session.StepFrame(+1);
+    session.StepFrame(-1);
+    EXPECT_EQ(session.current_position_ms(), 0);
+    EXPECT_EQ(session.state(), PlayerState::Idle);
+    EXPECT_TRUE(session.video_decoder() == nullptr);
+}
+
 // 暂停补采请求在无媒体 / 无解码线程时只置标记，不能崩，也不能改变状态。
 TEST(PlaybackSessionTest, RequestFrameRefreshWithoutMediaIsSafe) {
     PlaybackSession session;

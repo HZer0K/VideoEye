@@ -17,7 +17,9 @@
 #include <cstddef>
 
 #include <QDateTime>
+#include <QDir>
 #include <QFile>
+#include <QFileDialog>
 #include <QFileInfo>
 #include <QFont>
 #include <QHBoxLayout>
@@ -155,6 +157,7 @@ void PlayerPanel::SetupConnections() {
         }
     });
     connect(control_bar_->mvOverlayButton(), &QPushButton::toggled, this, &PlayerPanel::OnMvOverlayToggled);
+    connect(control_bar_->exportFrameButton(), &QPushButton::clicked, this, &PlayerPanel::ExportCurrentFrame);
     // 动图循环：开关状态直接交给播放引擎，EOF 处由解码线程决定是否回起点。
     connect(control_bar_->loopButton(), &QPushButton::toggled, this, [this](bool on) {
         if (player_)
@@ -705,6 +708,53 @@ void PlayerPanel::StopPlayback() {
     OnStop();
 }
 
+void PlayerPanel::ExportCurrentFrame() {
+    if (video_widget_ == nullptr) {
+        return;
+    }
+    // 直接存"画面上这一帧"的原始 QImage（不是按控件缩放后的结果），
+    // 视频 / 动图 / 静图 / Raw 像素序列都走同一条显示链路，所以都能导出。
+    const QImage frame = video_widget_->currentFrame();
+    if (frame.isNull()) {
+        emit StatusMessage(tr("当前没有可导出的画面"), 3000);
+        return;
+    }
+
+    const QFileInfo source_info(current_source_);
+    const QString base_name =
+        source_info.completeBaseName().isEmpty() ? QStringLiteral("frame") : source_info.completeBaseName();
+    const int position_ms = player_ ? std::max(0, player_->GetCurrentPosition()) : 0;
+    const QString default_name = QStringLiteral("%1_%2ms_%3.png")
+                                     .arg(base_name)
+                                     .arg(position_ms)
+                                     .arg(QDateTime::currentDateTime().toString(QStringLiteral("yyyyMMdd_HHmmss")));
+    const QString default_path =
+        source_info.absolutePath().isEmpty() ? default_name : QDir(source_info.absolutePath()).filePath(default_name);
+
+    const QString selected_filter = tr("PNG 图片 (*.png);;JPEG 图片 (*.jpg *.jpeg);;BMP 图片 (*.bmp)");
+    QString path = QFileDialog::getSaveFileName(this, tr("导出当前帧"), default_path, selected_filter);
+    if (path.isEmpty()) {
+        return;
+    }
+
+    const QString suffix = QFileInfo(path).suffix().toLower();
+    QString format = QStringLiteral("PNG");
+    if (suffix == QStringLiteral("jpg") || suffix == QStringLiteral("jpeg")) {
+        format = QStringLiteral("JPEG");
+    } else if (suffix == QStringLiteral("bmp")) {
+        format = QStringLiteral("BMP");
+    } else if (suffix != QStringLiteral("png")) {
+        // 用户自己删掉了扩展名：按默认 PNG 补齐，避免存出一个没有后缀的文件。
+        path += QStringLiteral(".png");
+    }
+    const bool ok = frame.save(path, format.toUtf8().constData(), format == QStringLiteral("JPEG") ? 95 : -1);
+    if (ok) {
+        emit StatusMessage(tr("已导出当前帧: %1").arg(path), 5000);
+    } else {
+        emit StatusMessage(tr("导出当前帧失败: %1").arg(path), 5000);
+    }
+}
+
 void PlayerPanel::OnSeek(int value) {
     if (raw_seq_->IsShowingRawImage()) {
         raw_seq_->StopRawPlayback(); // 键盘/程序化定位同样打断连续播放
@@ -761,22 +811,28 @@ void PlayerPanel::OnStepFrame(int direction) {
         return;
     }
     // 静图没有"下一帧"：Shift+←/→ 在这里翻到同目录的上一张/下一张。
-    // 动图例外 —— GIF/APNG 有真实时间轴，逐帧仍按时间戳定位（走下面的 seek）。
+    // 动图例外 —— GIF/APNG 有真实时间轴，逐帧交给播放器按帧时间戳定位。
     if (image_input_ && !is_animated_image_) {
         StepImageFile(direction);
         return;
     }
     if (player_ == nullptr)
         return;
-    // 视频模式没有独立的逐帧接口：按当前帧率折算一帧时长，再用精确帧定位。
-    // 帧率未知时用 25fps（与字幕 MicroDVD 缺省帧率一致），至少 1ms。
-    double fps = timecode_fps_;
-    if (fps <= 0.0)
-        fps = 25.0;
-    const int step_ms = std::max(1, static_cast<int>(std::lround(1000.0 / fps)));
-    const int duration = player_->GetDuration();
-    const int target = std::clamp(player_->GetCurrentPosition() + direction * step_ms, 0, std::max(0, duration));
-    player_->Seek(target, model::SeekMode::ExactFrame);
+    if (audio_only_mode_) {
+        // 纯音频没有"画面帧"可步进：保持按一帧时长快退/快进（与原行为一致）。
+        // 帧率未知时用 25fps（与字幕 MicroDVD 缺省帧率一致），至少 1ms。
+        double fps = timecode_fps_;
+        if (fps <= 0.0)
+            fps = 25.0;
+        const int step_ms = std::max(1, static_cast<int>(std::lround(1000.0 / fps)));
+        const int duration = player_->GetDuration();
+        const int target = std::clamp(player_->GetCurrentPosition() + direction * step_ms, 0, std::max(0, duration));
+        player_->Seek(target, model::SeekMode::ExactFrame);
+        return;
+    }
+    // 视频/动图：交给播放会话做精确到帧的步进（按已显示帧的时间戳定位，
+    // 不再用"当前位置 + 一帧时长"估算 —— 那会在两帧之间累积误差、重复或跳帧）。
+    player_->StepFrame(direction);
 }
 
 void PlayerPanel::OnVolumeDelta(int delta_percent) {
@@ -857,6 +913,10 @@ void PlayerPanel::RefreshNavButtons() {
     if (prev == nullptr || next == nullptr) {
         return;
     }
+    // 导出当前帧：只要不是纯音频、且有媒体源就显示（真正能不能存由调用时判空）。
+    if (QPushButton* export_frame = control_bar_->exportFrameButton()) {
+        export_frame->setVisible(!audio_only_mode_ && !current_source_.isEmpty());
+    }
     // Raw 序列自己维护这两个按钮（它的帧号边界与 total 一致，是另一套语义）：
     // 两种模式互斥（SetRawImageMode(true) 会清掉图片翻页），所以这里直接让位。
     if (raw_seq_->IsShowingRawImage()) {
@@ -867,16 +927,24 @@ void PlayerPanel::RefreshNavButtons() {
         return;
     }
     const bool nav = image_folder_index_ >= 0 && !image_folder_files_.isEmpty();
-    prev->setVisible(nav);
-    next->setVisible(nav);
-    prev->setEnabled(nav && image_folder_index_ > 0);
-    next->setEnabled(nav && image_folder_index_ + 1 < image_folder_files_.size());
+    // 视频逐帧：真正的视频文件才有"时间轴上的一帧"，静图/图片翻页是另一套语义（见上）。
+    const bool video_step = !nav && !audio_only_mode_ && !image_input_ && !current_source_.isEmpty();
+    const bool show = nav || video_step;
+    prev->setVisible(show);
+    next->setVisible(show);
     if (nav) {
+        prev->setEnabled(image_folder_index_ > 0);
+        next->setEnabled(image_folder_index_ + 1 < image_folder_files_.size());
         // 位置写进 tooltip：控制栏宽度紧张，塞不下"3/12"这种常驻文本，
         // 但用户需要知道"还有几张、我在第几张"。
         const QString where = tr("（%1/%2）").arg(image_folder_index_ + 1).arg(image_folder_files_.size());
         prev->setToolTip(tr("上一张") + where);
         next->setToolTip(tr("下一张") + where);
+    } else if (video_step) {
+        prev->setEnabled(true);
+        next->setEnabled(true);
+        prev->setToolTip(tr("上一帧 (Shift+←)"));
+        next->setToolTip(tr("下一帧 (Shift+→)"));
     }
 }
 
@@ -1126,6 +1194,8 @@ void PlayerPanel::OnMediaModeChanged(bool has_video) {
         audio_vis_->SetAlbumCover(QImage());
     }
 
+    // 有/无视频轨决定"上一帧/下一帧"与"导出当前帧"是否成立，跟音视频模式一起刷新。
+    RefreshNavButtons();
     UpdateOverlay();
 }
 

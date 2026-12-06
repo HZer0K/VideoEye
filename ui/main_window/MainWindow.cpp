@@ -556,6 +556,10 @@ void MainWindow::SetupMenuBar() {
     deps.open_url = [this]() { OnOpenURL(); };
     deps.exit_app = [this]() { OnExit(); };
     deps.show_format_support = [this]() { OnShowFormatSupport(); };
+    deps.export_current_frame = [this]() {
+        if (player_panel_)
+            player_panel_->ExportCurrentFrame();
+    };
     deps.export_video_frames = [this]() { export_coordinator_->OnExportVideoFrames(); };
     deps.export_video = [this]() { export_coordinator_->OnExportVideo(); };
     deps.export_audio = [this]() { export_coordinator_->OnExportAudio(); };

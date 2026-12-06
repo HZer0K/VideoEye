@@ -39,6 +39,7 @@ MenuBarActions BuildMenuBar(QMenuBar* bar, const MenuBarDeps& deps) {
     file_menu->addAction(QObject::tr("打开图片序列..."), Guard(deps.open_image_sequence));
     // 导出 子菜单
     QMenu* export_menu = file_menu->addMenu(QObject::tr("导出"));
+    export_menu->addAction(QObject::tr("导出当前帧..."), Guard(deps.export_current_frame));
     actions.export_frames = export_menu->addAction(QObject::tr("导出视频帧..."), Guard(deps.export_video_frames));
     export_menu->addAction(QObject::tr("导出视频..."), Guard(deps.export_video));
     export_menu->addAction(QObject::tr("导出音频..."), Guard(deps.export_audio));

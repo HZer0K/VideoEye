@@ -60,6 +60,9 @@ public:
     void Pause();
     void Stop();
     void Seek(int position_ms, model::SeekMode mode = model::SeekMode::NearestKeyframe);
+    // 逐帧步进（精确到帧）：direction < 0 → 上一帧；> 0 → 下一帧。
+    // 播放中调用会先暂停；没有视频轨 / 没有媒体时不做任何事。
+    void StepFrame(int direction);
 
     // 动图（GIF/APNG）循环：播到结尾回到起点继续，不发 PlaybackFinished。
     // 对静图无效果（单帧循环没有意义），由 PlaybackSession 按真实解复用器判定。

@@ -132,6 +132,9 @@ void PlaybackSession::Release() {
         audio_output_->StopOrRetire(audio_output_);
     video_stream_index_ = -1;
     audio_stream_index_ = -1;
+    // 换媒体后旧的逐帧锚点与请求都已失效。
+    pending_step_.store(0);
+    last_video_ts_sec_.store(std::numeric_limits<double>::quiet_NaN());
 }
 
 // --- 播放控制 ---
@@ -141,6 +144,8 @@ bool PlaybackSession::Play() {
         return false;
     if (state_.load() == model::PlayerState::Playing)
         return true;
+    // 恢复播放会覆盖逐帧意图：残留的步进请求会让播放中突然"跳一帧"。
+    pending_step_.store(0);
 
     // 状态迁移与 cv_ 唤醒必须在同一把锁里完成。
     // 否则解码线程可能已经求值完谓词、正准备进阻塞，唤醒却在它之前落到空处 ——
@@ -216,9 +221,11 @@ void PlaybackSession::Stop(bool notify_state_change) {
     {
         std::lock_guard<std::mutex> lock(mutex_);
         pending_seek_.store(false);
+        pending_step_.store(0);
         seek_request_ms_ = 0.0;
     }
     drop_until_sec_.store(-1.0);
+    last_video_ts_sec_.store(std::numeric_limits<double>::quiet_NaN());
     audio_output_.reset();
     current_position_ms_.store(0);
     if (notify_state_change) {
@@ -265,6 +272,47 @@ void PlaybackSession::Seek(int position_ms, model::SeekMode mode) {
         audio_output_->Clear();
     current_position_ms_.store(target_ms);
     emit PositionChanged(current_position_ms_.load(), duration_ms_);
+}
+
+void PlaybackSession::StepFrame(int direction) {
+    if (direction == 0 || !format_ctx_ || video_stream_index_ < 0) {
+        return;
+    }
+    // 播放中先暂停：逐帧是"定位"操作，继续播放会让画面立刻被下一帧盖住。
+    if (state_.load() == model::PlayerState::Playing) {
+        Pause();
+    }
+    const int step = direction > 0 ? 1 : -1;
+    // 显式 Stop 已经释放了音频输出（线程也已 join）：再直接起解码线程会变成
+    // "画面能走、声音没了"。这种情况让用户重新点播放（重开媒体）。
+    // 播到结尾也停在 Stopped，但线程仍 joinable —— 那条路径下面会回收后重起。
+    if (state_.load() == model::PlayerState::Stopped && !decode_thread_.joinable()) {
+        return;
+    }
+    // 解码线程只在"暂停且仍在运行"时能消费步进请求。播到结尾后线程会自行退出
+    // （state=Stopped，但 joinable 仍为 true），必须回收后重起，否则请求投出去没人处理。
+    if (!decode_thread_.joinable() || state_.load() != model::PlayerState::Paused) {
+        if (decode_thread_.joinable()) {
+            decode_thread_.join();
+        }
+        // 还没开始播放过（Idle / Stopped / EOF）: 直接以"暂停"状态起解码线程。
+        // 用 Paused 而不是先 Play 再 Pause，免得中间漏出去几帧把位置冲掉。
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            should_stop_.store(false);
+            state_.store(model::PlayerState::Paused);
+            pending_step_.store(step);
+            cv_.notify_one();
+        }
+        emit StateChanged(model::PlayerState::Paused);
+        decode_thread_ = std::thread(&PlaybackSession::DecodeThread, this);
+        return;
+    }
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        pending_step_.store(step);
+        cv_.notify_one();
+    }
 }
 
 void PlaybackSession::SetIdle() {
@@ -323,6 +371,18 @@ void PlaybackSession::DecodeThread() {
         // 本轮（含每次循环重启）已读到的包数。动图循环重启后若仍是 0，说明这个
         // demuxer 的 seek 只返回成功但读不出数据，继续循环就是空转。
         std::int64_t packets_since_restart = 0;
+
+        // 逐帧步进状态（只在解码线程内读写；UI 线程只投递 pending_step_）。
+        // step_active 期间只交付目标帧：下一帧跳过中间帧，上一帧把中间帧只画不分析。
+        int step_direction = 0;
+        double step_anchor_sec = 0.0;
+        double step_last_rendered_ts = std::numeric_limits<double>::quiet_NaN();
+        bool step_target_delivered = false;
+        bool step_active = false;
+        bool step_catching_up = false;
+        // 还没有任何一帧交付过（刚打开、未播放）：步进先把第一帧解出来，
+        // 否则"下一帧"会从 0 往后跳、第一帧永远看不到。
+        bool step_first_frame_mode = false;
 
         auto process_pending_seek = [&]() {
             double target_ms = 0.0;
@@ -383,6 +443,8 @@ void PlaybackSession::DecodeThread() {
             // 秒的 sleep —— 解码线程被睡死, 画面/进度条冻结。
             playback_clock.Reset();
             drop_until_sec_.store((mode == model::SeekMode::ExactFrame) ? (target_ms / 1000.0) : -1.0);
+            // 定位后旧锚点失效：等第一帧真正交付时再写回，逐帧步进才不会按旧位置算。
+            last_video_ts_sec_.store(std::numeric_limits<double>::quiet_NaN());
             current_position_ms_.store(static_cast<int>(target_ms));
             last_emitted_position_ms = static_cast<int>(target_ms);
             emit PositionChanged(current_position_ms_.load(), duration_ms_);
@@ -421,13 +483,43 @@ void PlaybackSession::DecodeThread() {
                 drop_until_sec_.store(-1.0);
             }
 
-            if (frame_paced_video) {
+            // 逐帧步进：锚点前后 epsilon 内的都算"当前帧"。
+            //   下一帧：跳过当前帧及更早的帧，交付第一帧更晚的；
+            //   上一帧：目标前的帧照常画出（最后一帧就是上一帧），但跳过分析；
+            //           回到当前帧时停止，且不再画它。
+            if (step_active) {
+                constexpr double kStepEpsilonSec = 0.0005;
+                if (step_first_frame_mode) {
+                    // 第一帧模式：解码出的第一帧就是目标，不做时间戳比较。
+                    step_target_delivered = true;
+                } else if (step_direction > 0) {
+                    if (frame_ts <= step_anchor_sec + kStepEpsilonSec) {
+                        return;
+                    }
+                    step_target_delivered = true;
+                } else {
+                    if (frame_ts >= step_anchor_sec - kStepEpsilonSec) {
+                        step_target_delivered = true;
+                        return;
+                    }
+                    step_catching_up = true;
+                }
+            }
+            // 记录"当前画面上那一帧"的时间戳：这是逐帧步进的唯一定位锚点。
+            last_video_ts_sec_.store(frame_ts, std::memory_order_relaxed);
+            if (step_active) {
+                step_last_rendered_ts = frame_ts;
+            }
+
+            if (frame_paced_video && !step_active) {
                 playback_clock.PaceTo(frame_ts);
                 EmitPositionIfNeeded(frame_ts, last_emitted_position_ms);
             }
-            last_video_sync_ts_ = frame_ts;
-            if (std::isfinite(last_audio_sync_ts_) && hooks_.on_sync_sample) {
-                hooks_.on_sync_sample(last_audio_sync_ts_, last_video_sync_ts_, false);
+            if (!step_active) {
+                last_video_sync_ts_ = frame_ts;
+                if (std::isfinite(last_audio_sync_ts_) && hooks_.on_sync_sample) {
+                    hooks_.on_sync_sample(last_audio_sync_ts_, last_video_sync_ts_, false);
+                }
             }
 
             // 画面输出只有一条路径: sws_scale 转 BGRA -> QImage -> FrameReady。
@@ -490,7 +582,7 @@ void PlaybackSession::DecodeThread() {
                 ctx.decoder = video_decoder_.get();
                 ctx.video_stream_index = video_stream_index_;
                 ctx.timestamp_seconds = frame_ts;
-                ctx.catching_up = drop_until_sec_.load() >= 0.0;
+                ctx.catching_up = (drop_until_sec_.load() >= 0.0) || step_catching_up;
                 hooks_.on_video_frame(ctx);
             }
         };
@@ -567,12 +659,120 @@ void PlaybackSession::DecodeThread() {
             }
         };
 
+        // 暂停中的逐帧步进：从关键帧解到"当前帧 ± 一帧"，只把目标帧留在画面上。
+        // 与精确帧 seek 的差别是锚点取**已交付画面的帧时间戳**，而不是进度条请求值 ——
+        // 请求值可能落在两帧之间，按它加减一帧会重复或跳过画面。
+        auto perform_step = [&](int direction) {
+            if (!format_ctx_ || video_stream_index_ < 0 || !video_decoder_) {
+                return;
+            }
+            const double displayed_ts = last_video_ts_sec_.load(std::memory_order_relaxed);
+            const bool anchor_known = std::isfinite(displayed_ts);
+            double anchor_sec = anchor_known ? displayed_ts : current_position_ms_.load() / 1000.0;
+            // 刚打开还没播过：两个方向都先把第一帧解出来，避免"下一帧"跳过第一帧。
+            const bool first_frame_mode = !anchor_known && current_position_ms_.load() <= 0;
+            constexpr double kStepEpsilonSec = 0.0005;
+            if (!first_frame_mode && direction < 0 && anchor_sec <= kStepEpsilonSec) {
+                // 已在第一帧：没有上一帧可步进，保持当前画面。
+                emit PositionChanged(current_position_ms_.load(), duration_ms_);
+                return;
+            }
+            const double target_sec =
+                first_frame_mode ? 0.0 : (direction > 0 ? anchor_sec + kStepEpsilonSec : anchor_sec - kStepEpsilonSec);
+            const std::int64_t timestamp = static_cast<std::int64_t>(target_sec * AV_TIME_BASE);
+            av_packet_unref(packet);
+            const int seek_ret = av_seek_frame(format_ctx_, -1, timestamp, AVSEEK_FLAG_BACKWARD);
+            bool byte_seek_used = false;
+            if (seek_ret < 0) {
+                byte_seek_used = TryByteSeek(format_ctx_, video_stream_index_,
+                                             static_cast<std::int64_t>(target_sec * 1000.0), duration_ms_);
+                if (!byte_seek_used) {
+                    emit Error(QStringLiteral("当前媒体不支持逐帧步进（缺少可定位的索引）"));
+                    return;
+                }
+            }
+            video_decoder_->Flush();
+            if (audio_decoder_) {
+                audio_decoder_->Flush();
+            }
+            playback_clock.Reset();
+            drop_until_sec_.store(-1.0);
+            last_video_ts_sec_.store(std::numeric_limits<double>::quiet_NaN());
+            // 裸流按字节定位后仍无 pts/dts：合成时间轴必须从目标位置续上，
+            // 否则 frame_ts 会从片头重新累加，步进结果与画面对不上。
+            if (byte_seek_used && video_stream_index_ >= 0 &&
+                video_stream_index_ < static_cast<int>(format_ctx_->nb_streams)) {
+                const AVRational time_base = format_ctx_->streams[video_stream_index_]->time_base;
+                raw_ts_filler.Rebase(
+                    video_stream_index_,
+                    bare_stream::MsToStreamTicks(static_cast<std::int64_t>(target_sec * 1000.0), time_base));
+                current_packet_ts_sec = target_sec;
+            }
+            // 步进本质是一次定位：让分析侧清掉与位置相关的旧状态（片段统计、场景基准），
+            // 与进度条 seek 保持同一口径。
+            if (hooks_.on_seek_done) {
+                hooks_.on_seek_done(target_sec * 1000.0, model::SeekMode::ExactFrame);
+            }
+
+            step_direction = direction > 0 ? 1 : -1;
+            step_anchor_sec = anchor_sec;
+            step_last_rendered_ts = std::numeric_limits<double>::quiet_NaN();
+            step_target_delivered = false;
+            step_catching_up = false;
+            step_first_frame_mode = first_frame_mode;
+            step_active = true;
+
+            while (!should_stop_.load() && !step_target_delivered) {
+                const int ret = av_read_frame(format_ctx_, packet);
+                if (ret < 0) {
+                    break;
+                }
+                // 裸流没有容器时间轴：步进路径也要先合成，否则 frame_ts 会停在上一次的值。
+                if (raw_ts_filler.Fill(packet, format_ctx_)) {
+                    logged_raw_timestamp_synthesis = true;
+                }
+                current_packet_ts_sec = PacketTimestampSeconds(format_ctx_, packet);
+                if (packet->stream_index == video_stream_index_) {
+                    if (video_decoder_->SendPacket(packet)) {
+                        while (!should_stop_.load() && video_decoder_->ReceiveFrame(frame_data)) {
+                            deliver_video_frame(packet);
+                            if (step_target_delivered) {
+                                break;
+                            }
+                        }
+                    }
+                }
+                // 步进只关心画面：音频包不解码、不入队，避免步进时冒出一小段声音。
+                av_packet_unref(packet);
+            }
+            av_packet_unref(packet);
+            step_active = false;
+            step_catching_up = false;
+            step_first_frame_mode = false;
+            step_direction = 0;
+
+            if (std::isfinite(step_last_rendered_ts)) {
+                const int pos_ms = static_cast<int>(step_last_rendered_ts * 1000.0);
+                current_position_ms_.store(pos_ms);
+                emit PositionChanged(pos_ms, duration_ms_);
+            } else {
+                // 没找到目标画面（已是最后一帧 / 解码不出帧）：位置保持不变。
+                emit PositionChanged(current_position_ms_.load(), duration_ms_);
+            }
+        };
+
         while (!should_stop_.load()) {
             if (process_pending_seek()) {
                 continue;
             }
 
             if (state_.load() == model::PlayerState::Paused) {
+                // 暂停中消费一次逐帧请求：移动一帧后继续等待，状态保持暂停。
+                const int pending_step = pending_step_.exchange(0);
+                if (pending_step != 0 && state_.load() == model::PlayerState::Paused && !should_stop_.load()) {
+                    perform_step(pending_step);
+                    continue;
+                }
                 // 暂停后不会再有帧回调，先让分析侧补发合并窗口里的最后一帧，
                 // 否则暂停画面上的运动矢量会停在最多 100ms 之前的位置。
                 if (hooks_.on_paused)
@@ -582,7 +782,7 @@ void PlaybackSession::DecodeThread() {
                     std::unique_lock<std::mutex> lock(mutex_);
                     cv_.wait(lock, [this] {
                         return state_.load() != model::PlayerState::Paused || should_stop_.load() ||
-                               pending_seek_.load() || refresh_requested_.load();
+                               pending_seek_.load() || refresh_requested_.load() || pending_step_.load() != 0;
                     });
                 }
                 // 暂停中开启分析时 UI 会请求"补采最后一帧"（见 RequestFrameRefresh）。

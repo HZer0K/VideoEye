@@ -617,6 +617,12 @@ void MediaPlayer::Seek(int position_ms, model::SeekMode mode) {
     impl_->playback_session_.Seek(position_ms, mode);
 }
 
+void MediaPlayer::StepFrame(int direction) {
+    LOG_INFO("StepFrame: direction=" + std::to_string(direction));
+    // 逐帧的解码/定位全部在 PlaybackSession 的解码线程里完成，门面只转发意图。
+    impl_->playback_session_.StepFrame(direction);
+}
+
 void MediaPlayer::SetAnimatedImageLoop(bool enable) {
     impl_->playback_session_.SetAnimatedImageLoop(enable);
     LOG_INFO(std::string("SetAnimatedImageLoop: ") + (enable ? "on" : "off"));

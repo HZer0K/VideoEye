@@ -49,6 +49,10 @@ public:
     QPushButton* nextFrameButton() const {
         return next_frame_button_;
     }
+    // 导出当前帧：把画面上这一帧存成图片（入口也在 文件 → 导出 菜单里）。
+    QPushButton* exportFrameButton() const {
+        return export_frame_button_;
+    }
     QPushButton* volumeButton() const {
         return volume_button_;
     }
@@ -97,6 +101,7 @@ private:
     QPushButton* stop_button_ = nullptr;
     QPushButton* prev_frame_button_ = nullptr;
     QPushButton* next_frame_button_ = nullptr;
+    QPushButton* export_frame_button_ = nullptr;
     QPushButton* volume_button_ = nullptr;
     QSlider* volume_slider_ = nullptr;
     QLabel* timecode_label_ = nullptr;

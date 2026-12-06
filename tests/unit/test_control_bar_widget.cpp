@@ -75,11 +75,15 @@ TEST(ControlBarWidgetTests, InitialControlsMatchLayoutContract) {
     EXPECT_EQ(0, seek->minimum());
     EXPECT_EQ(0, seek->maximum());
 
-    // 逐帧按钮默认隐藏（仅 raw 序列模式显示），其余主控件必须存在且可用
+    // 逐帧按钮默认隐藏（打开视频后由 PlayerPanel 显示），其余主控件必须存在且可用
     ASSERT_TRUE(bar.prevFrameButton() != nullptr);
     ASSERT_TRUE(bar.nextFrameButton() != nullptr);
     EXPECT_TRUE(bar.prevFrameButton()->isHidden());
     EXPECT_TRUE(bar.nextFrameButton()->isHidden());
+    // 导出当前帧同样是"有媒体才出现"的按钮，默认隐藏
+    ASSERT_TRUE(bar.exportFrameButton() != nullptr);
+    EXPECT_TRUE(bar.exportFrameButton()->isHidden());
+    EXPECT_EQ(QStringLiteral("导出当前帧"), bar.exportFrameButton()->accessibleName());
     ASSERT_TRUE(bar.playPauseButton() != nullptr);
     EXPECT_FALSE(bar.playPauseButton()->isHidden());
     EXPECT_TRUE(bar.playPauseButton()->isEnabled());

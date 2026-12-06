@@ -73,6 +73,23 @@ void ControlBarWidget::SetupUI() {
     next_frame_button_->setVisible(false);
     control_layout->addWidget(next_frame_button_);
 
+    // 导出当前帧（画面上的这一帧存成图片）。默认隐藏，打开媒体后由 PlayerPanel 显示。
+    export_frame_button_ = new QPushButton(this);
+    export_frame_button_->setObjectName("exportFrameButton");
+    export_frame_button_->setIcon(style()->standardIcon(QStyle::SP_DialogSaveButton));
+    export_frame_button_->setIconSize(QSize(16, 16));
+    export_frame_button_->setFixedSize(32, 28);
+    export_frame_button_->setToolTip(tr("导出当前帧（把画面保存为图片）"));
+    export_frame_button_->setAccessibleName(tr("导出当前帧"));
+    export_frame_button_->setVisible(false);
+    export_frame_button_->setStyleSheet("QPushButton#exportFrameButton {"
+                                        "  background-color: transparent; border: none;"
+                                        "}"
+                                        "QPushButton#exportFrameButton:hover {"
+                                        "  background-color: #21262D; border-radius: 4px;"
+                                        "}");
+    control_layout->addWidget(export_frame_button_);
+
     // 进度条
     seek_slider_ = new QSlider(Qt::Horizontal, this);
     seek_slider_->setRange(0, 0);

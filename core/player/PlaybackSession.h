@@ -142,6 +142,11 @@ public:
     // StateChanged —— 宿主与接收者都已进入半析构，信号落到 UI 槽就是野指针访问。
     void Stop(bool notify_state_change = true);
     void Seek(int position_ms, model::SeekMode mode);
+    // 逐帧步进（精确到帧）：direction < 0 → 上一帧；> 0 → 下一帧。
+    // 播放中调用会先暂停；没有视频轨 / 没有媒体时不做任何事。
+    // 锚点用"已显示帧的时间戳"而不是进度条上的毫秒请求值 —— 后者可能落在两帧之间，
+    // 按它加减一帧会重复或跳过画面。
+    void StepFrame(int direction);
 
     // 从起点重新播放（复用已打开的 demux 上下文，不重新探测、不重新打开文件）。
     // 与 Seek(0) 的差别：不做"有没有时长/能不能定位"的检查 —— 动图的容器时长
@@ -227,6 +232,11 @@ private:
     std::atomic<double> drop_until_sec_{-1.0}; // 精确帧: 丢弃此秒数之前的帧; <0 表示不丢弃
     std::atomic<bool> drag_seeking_{false};
     std::atomic<bool> rendering_suppressed_{false};
+    // 暂停中的逐帧请求：-1 上一帧 / +1 下一帧 / 0 无请求。只在解码线程的暂停分支消费。
+    std::atomic<int> pending_step_{0};
+    // 最近一次交付到画面的视频帧时间戳（秒）：逐帧步进的锚点。
+    // 不能用进度条位置代替 —— 它是"请求值"，精确帧定位后与真实帧时间戳通常有偏差。
+    std::atomic<double> last_video_ts_sec_{std::numeric_limits<double>::quiet_NaN()};
     // 动图循环开关（见 SetAnimatedImageLoop）；解码线程在 EOF 处读取
     std::atomic<bool> image_loop_{false};
     double last_video_sync_ts_ = std::numeric_limits<double>::quiet_NaN();

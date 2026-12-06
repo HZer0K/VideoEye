@@ -139,6 +139,8 @@ signals:
 public slots:
     void OnMacroblockInfoForOverlay(const model::MacroblockFrameAnalysis& analysis);
     void OnStreamStatsUpdate(const model::StreamStats& stats);
+    // 把当前画面存成图片。控制栏按钮与 文件 → 导出 → 导出当前帧 共用这一个入口。
+    void ExportCurrentFrame();
 
 private slots:
     // 播放控制

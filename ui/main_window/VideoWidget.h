@@ -85,6 +85,11 @@ public:
 
     // 显示一帧（解码线程转换好的 QImage）。空图时显示占位文案。
     void SetFrame(const QImage& image);
+    // 当前显示的原始帧（未按控件尺寸缩放）。导出当前帧直接用这一张，
+    // 不走 display rect 的缩放结果，避免把屏幕尺寸当成源分辨率。
+    QImage currentFrame() const {
+        return frame_;
+    }
 
     // 清除显示内容（重置为占位画面）
     void Clear();

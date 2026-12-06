@@ -334,3 +334,21 @@ TEST(VideoWidgetShortcutTests, KeysEmitPlayerIntents) {
     press(Qt::Key_M, Qt::ControlModifier);
     EXPECT_EQ(mutes, 1);
 }
+
+// 导出当前帧取的是控件里那张原图（不是按控件尺寸缩放后的结果），
+// 否则 4K 素材会被导出成窗口大小。
+TEST(VideoWidgetShortcutTests, CurrentFrameKeepsSourceResolution) {
+    EnsureApp();
+    VideoWidget widget;
+    widget.resize(320, 180);
+    EXPECT_TRUE(widget.currentFrame().isNull());
+
+    QImage source(1920, 1080, QImage::Format_ARGB32);
+    source.fill(Qt::darkCyan);
+    widget.SetFrame(source);
+    EXPECT_EQ(1920, widget.currentFrame().width());
+    EXPECT_EQ(1080, widget.currentFrame().height());
+
+    widget.Clear();
+    EXPECT_TRUE(widget.currentFrame().isNull());
+}
