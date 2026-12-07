@@ -64,6 +64,27 @@ public:
     bool SendPacket(AVPacket* packet);
     bool ReceiveFrame(model::FrameData& output_frame);
 
+    // 取出一帧**未经 CPU 下载**的解码帧（硬件解码时 data[0] 是设备指针）。
+    // 成功时 out 由调用方负责 av_frame_free；帧的元数据（宽高/pts/时间戳）与
+    // ReceiveFrame 完全一致，只是像素还留在显存里。
+    //
+    // 用途只有一个：给 GPU 侧转换（见 D3D11VideoConverter）留一条不落地内存的路。
+    // 一旦拿它取过帧，就只能用 ExportFrame 把它转成 FrameData，否则像素就丢了。
+    bool ReceiveRawFrame(AVFrame*& out);
+
+    // 把一帧解码结果转成 CPU 可读的 FrameData（硬件帧先下载到系统内存）。
+    // 正常解码请用 ReceiveFrame；这个入口给"已经用 ReceiveRawFrame 取出、
+    // 但 GPU 转换失败需要回退"的场景。
+    bool ExportFrame(AVFrame* decoded, model::FrameData& output_frame);
+
+    // 只填元数据（宽高/像素格式/pts/时间戳），不碰像素。GPU 路径用。
+    void FillFrameInfo(const AVFrame* frame, model::FrameData& output_frame) const;
+
+    // 硬件设备上下文（AV_HWDEVICE_TYPE_*）；软件解码时为 nullptr。
+    AVBufferRef* hw_device_ctx() const {
+        return hw_device_ctx_;
+    }
+
     // 解码一帧
     bool DecodePacket(AVPacket* packet, model::FrameData& output_frame);
 
@@ -87,6 +108,10 @@ public:
     void Close();
 
 private:
+    // 从解码器（或 EAGAIN 暂存队列）借出一帧，所有权仍在解码器/队列里。
+    // 取不到（EAGAIN / EOF）返回 nullptr。用完必须调 ReleaseDecodedFrame。
+    AVFrame* AcquireDecodedFrame();
+    void ReleaseDecodedFrame(AVFrame* decoded);
     // 将硬件帧 hw_frame 下载到系统内存 (输出到 sw_frame)
     bool DownloadHwFrame(AVFrame* sw_frame, AVFrame* hw_frame);
     // 把解码帧（可能是硬件帧）转成可 CPU 读的 sw_frame_，返回可访问的数据（取不到时返回 nullptr）

@@ -104,6 +104,12 @@ void RealtimeAnalysisController::InstallHooks() {
     hooks.on_sync_sample = [this](double audio_ts, double video_ts, bool audio_anchor) {
         EmitSyncSample(audio_ts, video_ts, audio_anchor);
     };
+    // 这三类分析都要逐像素读帧。只开着帧类型 / 时间轴 / 统计时不需要 CPU 像素,
+    // 硬解帧就可以留在显存里由 GPU 转成画面(见 PlaybackSession 的 GPU 路径)。
+    hooks.wants_cpu_pixels = [this]() {
+        return analysis_.IsSceneChangeAnalysisEnabled() || analysis_.IsVisualDefectAnalysisEnabled() ||
+               analysis_.IsMacroblockAnalysisEnabled();
+    };
     playback_.SetHooks(std::move(hooks));
 }
 
@@ -600,13 +606,18 @@ void RealtimeAnalysisController::OnVideoFrame(const VideoFrameContext& ctx) {
     AVFormatContext* format_ctx = ctx.format_ctx;
     const double frame_ts = ctx.timestamp_seconds;
 
-    if (frame_data.width <= 0 || frame_data.height <= 0 || !frame_data.data[0]) {
+    if (frame_data.width <= 0 || frame_data.height <= 0 || (!frame_data.data[0] && !ctx.raw_frame)) {
         LOG_WARN("跳过无效帧数据");
         EmitAnalysisEvent(model::AnalysisEventSeverity::Error, tr("无效视频帧"), ctx.video_stream_index,
                           static_cast<qint64>(frame_data.pts), frame_data.timestamp, tr("检测到无效视频帧"),
                           tr("视频帧的宽高或数据指针无效，已被跳过。"));
         return;
     }
+
+    // GPU 路径下像素还在显存里: 帧类型 / 时间轴 / 流统计只需要元数据, 照常推进;
+    // 场景切换 / 画面质量 / 宏块要读像素, 开启时解码侧已经回落到 CPU 帧
+    // (见 PlaybackSession::Hooks::wants_cpu_pixels), 这里再按 data[0] 兜一道。
+    const bool has_cpu_pixels = frame_data.data[0] != nullptr;
 
     // 逐媒体帧号: 每个交付帧都推进，不受功能开关影响（Seek 追赶阶段跳过的帧不计）。
     // 帧表与运动矢量面板共用这个号，中途开启分析或 Seek 之后两边才不会各算各的。
@@ -666,7 +677,7 @@ void RealtimeAnalysisController::OnVideoFrame(const VideoFrameContext& ctx) {
     }
 
     // 宏块分析 (运动矢量 / 块统计)
-    if (!ctx.catching_up && ctx.raw_frame) {
+    if (!ctx.catching_up && ctx.raw_frame && has_cpu_pixels) {
         AnalyzeMacroblockFrame(ctx.raw_frame, frame_index, static_cast<qint64>(frame_data.pts), frame_data.timestamp,
                                static_cast<int>(ctx.decoder->GetLastPictureType()),
                                static_cast<int>(ctx.decoder->GetCodecId()));
@@ -675,12 +686,12 @@ void RealtimeAnalysisController::OnVideoFrame(const VideoFrameContext& ctx) {
     // 场景切换检测: 逐帧计算灰度直方图, 与上一帧比较巴氏距离。
     // 帧号用逐媒体帧号, 与帧表/运动矢量面板同一口径 —— 用独立计数器时,
     // 中途开启分析的帧序号会和帧表错开, 两边对不上。
-    if (!ctx.catching_up) {
+    if (!ctx.catching_up && has_cpu_pixels) {
         AnalyzeSceneChangeFrame(frame_data, frame_index);
     }
 
     // 画面质量 / 视觉缺陷: 按采样档位抽取解码帧（降采样后投递分析器）
-    if (!ctx.catching_up && analysis_.IsVisualDefectAnalysisEnabled()) {
+    if (!ctx.catching_up && has_cpu_pixels && analysis_.IsVisualDefectAnalysisEnabled()) {
         try {
             double vd_ts = frame_data.timestamp;
             if ((vd_ts == 0.0 || std::isnan(vd_ts) || std::isinf(vd_ts)) && format_ctx && ctx.video_stream_index >= 0) {

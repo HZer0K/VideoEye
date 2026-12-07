@@ -629,6 +629,17 @@ void MainWindow::SetupMenuBar() {
         if (player_)
             player_->SetSeekMode(mode);
     };
+    deps.set_hardware_decoding = [this](bool enabled) {
+        if (player_)
+            player_->SetHardwareDecodingEnabled(enabled);
+        // 解码器是打开媒体时创建的：切换只影响下一次打开，这里明确说清楚，
+        // 免得用户以为勾了没反应。
+        if (statusBar()) {
+            statusBar()->showMessage(enabled ? tr("硬件解码已开启（重新打开媒体后生效）")
+                                             : tr("硬件解码已关闭（重新打开媒体后生效）"),
+                                     5000);
+        }
+    };
     menu_actions_ = ui::BuildMenuBar(menuBar(), deps);
 }
 

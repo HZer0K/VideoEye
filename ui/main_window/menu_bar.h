@@ -48,6 +48,9 @@ struct MenuBarDeps {
     std::function<void(bool checked)> toggle_player_area;
     std::function<void(PlayerPanel::LayoutPreset)> apply_layout_preset;
     std::function<void(model::SeekMode)> set_seek_mode;
+    // 硬件解码（GPU）开关。解码器在打开媒体时创建，切换只对下一次打开生效。
+    std::function<void(bool enabled)> set_hardware_decoding;
+    bool hardware_decoding_enabled = false;
 };
 
 // 建好整条菜单栏。bar 通常是 MainWindow::menuBar()；重复调用会追加一组菜单

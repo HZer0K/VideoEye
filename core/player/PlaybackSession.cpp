@@ -12,6 +12,7 @@
 extern "C" {
 #include <libavcodec/avcodec.h>
 #include <libavutil/avutil.h>
+#include <libavutil/hwcontext.h>
 #include <libavutil/time.h>
 #include <libswscale/swscale.h>
 }
@@ -20,6 +21,10 @@ extern "C" {
 #include "core/domain/model/ImageDemuxer.h"
 #include "core/player/BareStreamUtils.h"
 #include "infrastructure/logging/Logger.h"
+
+#ifdef _WIN32
+#include "core/player/D3D11VideoConverter.h"
+#endif
 
 namespace videoeye {
 namespace player {
@@ -451,6 +456,49 @@ void PlaybackSession::DecodeThread() {
             return true;
         };
 
+        // ---- GPU 侧画面转换（仅 Windows + D3D11VA）----
+        //
+        // 硬解帧本来就躺在显存里: 老路径要先把整幅 NV12 下到内存、memcpy 进
+        // FrameData、最后用 sws_scale 在 CPU 上转 BGRA —— 一个 4K 帧要多搬
+        // 约 45MB。这里改成让显卡的 VideoProcessor 直接转出 BGRA, CPU 只回读
+        // 最终图像, 下载与 sws 全省掉。
+        // 需要读像素的分析(场景切换 / 画面质量 / 宏块)开着时整帧回落 CPU 路径,
+        // 判定见 receive_video_frame 的 wants_cpu_pixels。
+#ifdef _WIN32
+        bool gpu_render = false;
+        D3D11VideoConverter gpu_converter;
+        if (video_decoder_ && video_decoder_->GetHwDeviceType() == AV_HWDEVICE_TYPE_D3D11VA &&
+            video_decoder_->hw_device_ctx()) {
+            gpu_render = gpu_converter.Initialize(video_decoder_->hw_device_ctx());
+        }
+#endif
+        // 本轮交付的硬件帧(GPU 路径)。交付完必须立刻放手: 长时间占着解码器
+        // 帧池里的纹理会让硬解停止出帧。unique_ptr 保证中途 return / 异常也不漏。
+        struct AvFrameReleaser {
+            void operator()(AVFrame* frame) const {
+                if (frame)
+                    av_frame_free(&frame);
+            }
+        };
+        std::unique_ptr<AVFrame, AvFrameReleaser> current_hw_frame;
+        // 取一帧交给交付路径。GPU 路径下帧不下载到内存, 由交付逻辑决定是否回读。
+        auto receive_video_frame = [&](model::FrameData& out) -> bool {
+            current_hw_frame.reset();
+#ifdef _WIN32
+            const bool want_pixels = hooks_.wants_cpu_pixels && hooks_.wants_cpu_pixels();
+            if (gpu_render && !want_pixels) {
+                AVFrame* raw = nullptr;
+                if (!video_decoder_->ReceiveRawFrame(raw))
+                    return false;
+                // 元数据(宽高/pts/时间戳)与 CPU 路径完全一致: 帧表、时间轴只读这些。
+                video_decoder_->FillFrameInfo(raw, out);
+                current_hw_frame.reset(raw);
+                return true;
+            }
+#endif
+            return video_decoder_->ReceiveFrame(out);
+        };
+
         // ---- 单帧交付（主循环与 EOF 排空共用）----
         //
         // 尾帧排空必须走**同一条**渲染/上报路径: 另写一份排空逻辑等于给
@@ -522,51 +570,75 @@ void PlaybackSession::DecodeThread() {
                 }
             }
 
-            // 画面输出只有一条路径: sws_scale 转 BGRA -> QImage -> FrameReady。
+            // 画面输出只有一条路径: 转成 QImage -> FrameReady。
             // 播放区隐藏时整段跳过: 解码、实时分析、音频均不受影响。
             if (!rendering_suppressed_.load(std::memory_order_relaxed)) {
-                // 与 OnVideoFrame 的判空保持一致: 格式合法但像素平面为空 /
-                // 宽高为 0 的帧(畸形帧或异常像素格式)不能交给 sws_scale,
-                // 否则会拿空 src_data[0] 段错误, 且不在 try/catch 内 -> 整进程崩。
-                //
-                // 还要先过像素预算：这里是要按 4 B/px 分配 QImage 的地方，畸形流或
-                // 超大静图能一次要几 GiB。正常图片在打开阶段就被拒了（见
-                // OpenController::Prepare），这条只是渲染线程的最后一道内存防线。
-                bool render_budget_ok = true;
-                if (frame_data.format >= 0 && frame_data.data[0] && frame_data.width > 0 && frame_data.height > 0) {
-                    if (model::ExceedsImagePixelBudget(frame_data.width, frame_data.height)) {
-                        render_budget_ok = false;
-                        // 不 emit Error: 那条路径会弹模态框，逐帧弹会把界面直接锁死。
-                        if (!render_budget_reported) {
-                            render_budget_reported = true;
-                            LOG_ERROR("Render skipped: frame " + std::to_string(frame_data.width) + "x" +
-                                      std::to_string(frame_data.height) + " exceeds render budget (" +
-                                      std::to_string(model::kMaxRenderImagePixels) + " px)");
-                        }
-                    } else if (sws_src_w != frame_data.width || sws_src_h != frame_data.height ||
-                               sws_src_fmt != frame_data.format) {
-                        sws_src_w = frame_data.width;
-                        sws_src_h = frame_data.height;
-                        sws_src_fmt = frame_data.format;
-                    }
-                    if (render_budget_ok) {
-                        sws_ctx = sws_getCachedContext(sws_ctx, frame_data.width, frame_data.height,
-                                                       static_cast<AVPixelFormat>(frame_data.format), frame_data.width,
-                                                       frame_data.height, AV_PIX_FMT_BGRA, SWS_BILINEAR, nullptr,
-                                                       nullptr, nullptr);
-                    }
+                QImage rendered;
+#ifdef _WIN32
+                // GPU 路径: 硬解帧不落地内存, 直接在显存里转成 BGRA 再回读。
+                if (gpu_render && current_hw_frame) {
+                    rendered = gpu_converter.Convert(current_hw_frame.get(), frame_data.width, frame_data.height);
                 }
-                if (render_budget_ok && sws_ctx) {
-                    QImage qimage(frame_data.width, frame_data.height, QImage::Format_ARGB32);
-                    if (!qimage.isNull()) {
-                        std::uint8_t* dst_slices[4] = {qimage.bits(), nullptr, nullptr, nullptr};
-                        int dst_linesize[4] = {static_cast<int>(qimage.bytesPerLine()), 0, 0, 0};
-                        sws_scale(sws_ctx, frame_data.data, frame_data.linesize, 0, frame_data.height, dst_slices,
-                                  dst_linesize);
-                        emit FrameReady(qimage);
-                        if (++decoded_frames % 120 == 0) {
-                            LOG_INFO("DecodeThread heartbeat: frames=" + std::to_string(decoded_frames) +
-                                     " pos_ms=" + std::to_string(current_position_ms_.load()));
+#endif
+                if (!rendered.isNull()) {
+                    emit FrameReady(rendered);
+                    if (++decoded_frames % 120 == 0) {
+                        LOG_INFO("DecodeThread heartbeat: frames=" + std::to_string(decoded_frames) +
+                                 " pos_ms=" + std::to_string(current_position_ms_.load()));
+                    }
+                } else {
+                    // GPU 转换不可用 / 这一帧不支持(如 HDR): 先把帧下载到内存,
+                    // 再走原来的 sws 路径 —— 只在 GPU 路径下需要下载。
+                    if (!frame_data.data[0] && current_hw_frame) {
+                        const double delivered_ts = frame_data.timestamp;
+                        if (video_decoder_->ExportFrame(current_hw_frame.get(), frame_data)) {
+                            // 交付用的时间戳已经过裸流/包时间戳兜底, 不能被下载结果覆盖。
+                            frame_data.timestamp = delivered_ts;
+                        }
+                    }
+                    // 与 OnVideoFrame 的判空保持一致: 格式合法但像素平面为空 /
+                    // 宽高为 0 的帧(畸形帧或异常像素格式)不能交给 sws_scale,
+                    // 否则会拿空 src_data[0] 段错误, 且不在 try/catch 内 -> 整进程崩。
+                    //
+                    // 还要先过像素预算：这里是要按 4 B/px 分配 QImage 的地方，畸形流或
+                    // 超大静图能一次要几 GiB。正常图片在打开阶段就被拒了（见
+                    // OpenController::Prepare），这条只是渲染线程的最后一道内存防线。
+                    bool render_budget_ok = true;
+                    if (frame_data.format >= 0 && frame_data.data[0] && frame_data.width > 0 && frame_data.height > 0) {
+                        if (model::ExceedsImagePixelBudget(frame_data.width, frame_data.height)) {
+                            render_budget_ok = false;
+                            // 不 emit Error: 那条路径会弹模态框，逐帧弹会把界面直接锁死。
+                            if (!render_budget_reported) {
+                                render_budget_reported = true;
+                                LOG_ERROR("Render skipped: frame " + std::to_string(frame_data.width) + "x" +
+                                          std::to_string(frame_data.height) + " exceeds render budget (" +
+                                          std::to_string(model::kMaxRenderImagePixels) + " px)");
+                            }
+                        } else if (sws_src_w != frame_data.width || sws_src_h != frame_data.height ||
+                                   sws_src_fmt != frame_data.format) {
+                            sws_src_w = frame_data.width;
+                            sws_src_h = frame_data.height;
+                            sws_src_fmt = frame_data.format;
+                        }
+                        if (render_budget_ok) {
+                            sws_ctx = sws_getCachedContext(sws_ctx, frame_data.width, frame_data.height,
+                                                           static_cast<AVPixelFormat>(frame_data.format),
+                                                           frame_data.width, frame_data.height, AV_PIX_FMT_BGRA,
+                                                           SWS_BILINEAR, nullptr, nullptr, nullptr);
+                        }
+                    }
+                    if (render_budget_ok && sws_ctx) {
+                        QImage qimage(frame_data.width, frame_data.height, QImage::Format_ARGB32);
+                        if (!qimage.isNull()) {
+                            std::uint8_t* dst_slices[4] = {qimage.bits(), nullptr, nullptr, nullptr};
+                            int dst_linesize[4] = {static_cast<int>(qimage.bytesPerLine()), 0, 0, 0};
+                            sws_scale(sws_ctx, frame_data.data, frame_data.linesize, 0, frame_data.height, dst_slices,
+                                      dst_linesize);
+                            emit FrameReady(qimage);
+                            if (++decoded_frames % 120 == 0) {
+                                LOG_INFO("DecodeThread heartbeat: frames=" + std::to_string(decoded_frames) +
+                                         " pos_ms=" + std::to_string(current_position_ms_.load()));
+                            }
                         }
                     }
                 }
@@ -575,7 +647,11 @@ void PlaybackSession::DecodeThread() {
             if (hooks_.on_video_frame) {
                 VideoFrameContext ctx;
                 ctx.frame = &frame_data;
-                ctx.raw_frame = video_decoder_->GetLastRawFrame();
+                // GPU 路径下像素没落到内存: 把硬件帧当"原始帧"递下去(它带着 pts /
+                // best_effort / 帧类型), 只读元数据的分析照常工作; 需要像素的分析
+                // 由 wants_cpu_pixels 保证走 CPU 帧, 此时给的是可读的那一帧。
+                ctx.raw_frame = frame_data.data[0] ? video_decoder_->GetLastRawFrame() : current_hw_frame.get();
+
                 // 排空阶段没有"当前包": 传 nullptr 而不是把上一包的残壳递下去
                 ctx.packet = pkt;
                 ctx.format_ctx = format_ctx_;
@@ -734,7 +810,7 @@ void PlaybackSession::DecodeThread() {
                 current_packet_ts_sec = PacketTimestampSeconds(format_ctx_, packet);
                 if (packet->stream_index == video_stream_index_) {
                     if (video_decoder_->SendPacket(packet)) {
-                        while (!should_stop_.load() && video_decoder_->ReceiveFrame(frame_data)) {
+                        while (!should_stop_.load() && receive_video_frame(frame_data)) {
                             deliver_video_frame(packet);
                             if (step_target_delivered) {
                                 break;
@@ -824,7 +900,7 @@ void PlaybackSession::DecodeThread() {
                 // 之后 receive 会一直给到 AVERROR_EOF。
                 if (video_decoder_) {
                     video_decoder_->SendPacket(nullptr);
-                    while (!should_stop_.load() && video_decoder_->ReceiveFrame(frame_data)) {
+                    while (!should_stop_.load() && receive_video_frame(frame_data)) {
                         deliver_video_frame(nullptr);
                     }
                 }
@@ -918,7 +994,7 @@ void PlaybackSession::DecodeThread() {
             // --- 视频解码 ---
             if (packet->stream_index == video_stream_index_ && video_decoder_) {
                 if (video_decoder_->SendPacket(packet)) {
-                    while (!should_stop_.load() && video_decoder_->ReceiveFrame(frame_data)) {
+                    while (!should_stop_.load() && receive_video_frame(frame_data)) {
                         deliver_video_frame(packet);
                     }
                 }

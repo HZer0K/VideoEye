@@ -12,6 +12,66 @@ extern "C" {
 namespace videoeye {
 namespace player {
 
+namespace {
+
+AVPixelFormat HwPixelFmtForDevice(AVHWDeviceType type) {
+    switch (type) {
+    case AV_HWDEVICE_TYPE_D3D11VA:
+        return AV_PIX_FMT_D3D11;
+    case AV_HWDEVICE_TYPE_DXVA2:
+        return AV_PIX_FMT_DXVA2_VLD;
+    case AV_HWDEVICE_TYPE_CUDA:
+        return AV_PIX_FMT_CUDA;
+    case AV_HWDEVICE_TYPE_VAAPI:
+        return AV_PIX_FMT_VAAPI;
+    case AV_HWDEVICE_TYPE_VDPAU:
+        return AV_PIX_FMT_VDPAU;
+    case AV_HWDEVICE_TYPE_VIDEOTOOLBOX:
+        return AV_PIX_FMT_VIDEOTOOLBOX;
+    case AV_HWDEVICE_TYPE_QSV:
+        return AV_PIX_FMT_QSV;
+    case AV_HWDEVICE_TYPE_VULKAN:
+        return AV_PIX_FMT_VULKAN;
+    case AV_HWDEVICE_TYPE_OPENCL:
+        return AV_PIX_FMT_OPENCL;
+    default:
+        return AV_PIX_FMT_NONE;
+    }
+}
+
+// get_format 是 C 函数指针, 不能捕获成员, 用线程局部变量把"本次要选的设备类型"传进来
+// (avcodec_open2 在当前线程同步调用它, 线程内不会串)。
+//
+// 为什么必须按设备类型选: FFmpeg 8 的统一解码器(如 h264 / hevc)会一次列出
+// vulkan / cuda / d3d11va / vaapi 等多种硬件格式, 原来"取第一个硬件格式"会选到与
+// 已建好的设备不匹配的那一个, 解码器随即拒绝出帧
+// (日志: Invalid setup for format vulkan: does not match the type of the provided device context)。
+thread_local AVHWDeviceType tls_hw_device_type = AV_HWDEVICE_TYPE_NONE;
+
+AVPixelFormat SelectHwPixelFormat(AVCodecContext*, const enum AVPixelFormat* pix_fmts) {
+    if (!pix_fmts) {
+        return AV_PIX_FMT_NONE;
+    }
+    const AVPixelFormat wanted = HwPixelFmtForDevice(tls_hw_device_type);
+    if (wanted != AV_PIX_FMT_NONE) {
+        for (const AVPixelFormat* p = pix_fmts; *p != AV_PIX_FMT_NONE; ++p) {
+            if (*p == wanted) {
+                return *p;
+            }
+        }
+    }
+    // 没有完全匹配的: 退回任一硬件格式(与改造前一致), 再没有就让解码器自己给。
+    for (const AVPixelFormat* p = pix_fmts; *p != AV_PIX_FMT_NONE; ++p) {
+        const AVPixFmtDescriptor* desc = av_pix_fmt_desc_get(*p);
+        if (desc && (desc->flags & AV_PIX_FMT_FLAG_HWACCEL)) {
+            return *p;
+        }
+    }
+    return pix_fmts[0];
+}
+
+} // namespace
+
 // VideoDecoder 实现
 VideoDecoder::VideoDecoder() {
     frame_ = av_frame_alloc();
@@ -96,13 +156,20 @@ std::vector<AVHWDeviceType> VideoDecoder::GetAvailableHwDeviceTypes() {
     std::vector<AVHWDeviceType> types;
     // 按优先级遍历常用硬件加速方法
     static const AVHWDeviceType kPreferredTypes[] = {
+#ifdef _WIN32
+        // Windows 上优先 D3D11VA: 各厂商都支持, 而且它是本项目唯一能"帧不出显存"
+        // 的硬件解码路径(见 D3D11VideoConverter)。CUDA / QSV 的帧只能下载回 CPU。
+        AV_HWDEVICE_TYPE_D3D11VA,
+#endif
         AV_HWDEVICE_TYPE_VAAPI,        // Linux AMD/Intel
         AV_HWDEVICE_TYPE_CUDA,         // NVIDIA
         AV_HWDEVICE_TYPE_VDPAU,        // NVIDIA (legacy)
         AV_HWDEVICE_TYPE_VIDEOTOOLBOX, // macOS/iOS
-        AV_HWDEVICE_TYPE_D3D11VA,      // Windows
-        AV_HWDEVICE_TYPE_DXVA2,        // Windows (legacy)
-        AV_HWDEVICE_TYPE_QSV,          // Intel Quick Sync
+#ifndef _WIN32
+        AV_HWDEVICE_TYPE_D3D11VA, // Windows
+#endif
+        AV_HWDEVICE_TYPE_DXVA2, // Windows (legacy)
+        AV_HWDEVICE_TYPE_QSV,   // Intel Quick Sync
     };
 
     // 探测时临时降低 FFmpeg 日志级别，避免硬件驱动不兼容的错误刷屏
@@ -190,27 +257,22 @@ found_codec:
 
     // 设置硬件设备上下文和 get_format 回调
     codec_ctx_->hw_device_ctx = av_buffer_ref(hw_device_ctx_);
-    codec_ctx_->get_format = [](AVCodecContext*, const enum AVPixelFormat* pix_fmts) -> enum AVPixelFormat {
-        for (const enum AVPixelFormat* p = pix_fmts; *p != AV_PIX_FMT_NONE;
-             ++p){const AVPixFmtDescriptor* desc = av_pix_fmt_desc_get(*p);
-                  if (desc && (desc->flags & AV_PIX_FMT_FLAG_HWACCEL)){return *p;}
-}
-return pix_fmts[0];
-}; // namespace player
+    tls_hw_device_type = hw_type;
+    codec_ctx_->get_format = SelectHwPixelFormat;
 
-// 导出运动矢量 side data (供宏块分析使用)
-codec_ctx_->export_side_data |= AV_CODEC_EXPORT_DATA_MVS;
+    // 导出运动矢量 side data (供宏块分析使用)
+    codec_ctx_->export_side_data |= AV_CODEC_EXPORT_DATA_MVS;
 
-ret = avcodec_open2(codec_ctx_, codec, nullptr);
-if (ret < 0) {
-    Close();
-    return false;
-}
+    ret = avcodec_open2(codec_ctx_, codec, nullptr);
+    if (ret < 0) {
+        Close();
+        return false;
+    }
 
-hw_device_type_ = hw_type;
-width_ = codec_ctx_->width;
-height_ = codec_ctx_->height;
-return true;
+    hw_device_type_ = hw_type;
+    width_ = codec_ctx_->width;
+    height_ = codec_ctx_->height;
+    return true;
 } // namespace videoeye
 
 bool VideoDecoder::DownloadHwFrame(AVFrame* sw_frame, AVFrame* hw_frame) {
@@ -315,29 +377,93 @@ bool VideoDecoder::SendPacket(AVPacket* packet) {
     return true;
 }
 
-bool VideoDecoder::ReceiveFrame(model::FrameData& output_frame) {
+AVFrame* VideoDecoder::AcquireDecodedFrame() {
     if (!codec_ctx_ || !frame_) {
-        return false;
+        return nullptr;
     }
 
     // 上次 SendPacket 撞 EAGAIN 时收下的帧还排着队: 必须先入先出把它们交出去,
     // 否则解码顺序就乱了(画面跳变 / 音画不同步)。
-    AVFrame* decoded = frame_;
     if (!pending_frames_.empty()) {
-        decoded = pending_frames_.front();
-    } else {
-        int ret = avcodec_receive_frame(codec_ctx_, frame_);
-        if (ret < 0) {
-            if (ret == AVERROR(EAGAIN) || ret == AVERROR_EOF) {
-                return false;
-            }
+        return pending_frames_.front();
+    }
+
+    const int ret = avcodec_receive_frame(codec_ctx_, frame_);
+    if (ret < 0) {
+        if (ret != AVERROR(EAGAIN) && ret != AVERROR_EOF) {
             std::cerr << "Error receiving frame from decoder" << std::endl;
-            return false;
         }
+        return nullptr;
+    }
+    return frame_;
+}
+
+void VideoDecoder::ReleaseDecodedFrame(AVFrame* decoded) {
+    if (decoded && decoded != frame_) {
+        // 队列里那一帧已被接管(软件路径 move 走 / 硬件路径已下载 / 原始帧已 clone),
+        // 出队并释放空壳; decoded == frame_ 时它的生命周期归解码器, 不走这里。
+        pending_frames_.pop_front();
+        av_frame_free(&decoded);
+    }
+}
+
+bool VideoDecoder::ReceiveFrame(model::FrameData& output_frame) {
+    AVFrame* decoded = AcquireDecodedFrame();
+    if (!decoded) {
+        return false;
     }
 
     last_pict_type_ = decoded->pict_type;
 
+    if (!ExportFrame(decoded, output_frame)) {
+        // 取不出可读数据时不推进队列, 与改造前一致(上层据此停止本次取帧)。
+        return false;
+    }
+    ReleaseDecodedFrame(decoded);
+    return true;
+}
+
+bool VideoDecoder::ReceiveRawFrame(AVFrame*& out) {
+    out = nullptr;
+    AVFrame* decoded = AcquireDecodedFrame();
+    if (!decoded) {
+        return false;
+    }
+
+    last_pict_type_ = decoded->pict_type;
+    // clone 只加一次引用计数, 像素仍留在显存: 把帧从解码器的复用槽里摘出来,
+    // 交给调用方在本次交付内使用。
+    out = av_frame_clone(decoded);
+    ReleaseDecodedFrame(decoded);
+    if (!out) {
+        std::cerr << "Failed to clone frame" << std::endl;
+        return false;
+    }
+    return true;
+}
+
+void VideoDecoder::FillFrameInfo(const AVFrame* frame, model::FrameData& output_frame) const {
+    output_frame.Clear();
+
+    output_frame.width = frame->width;
+    output_frame.height = frame->height;
+    output_frame.format = frame->format;
+    if (frame->pts != AV_NOPTS_VALUE) {
+        output_frame.pts = frame->pts;
+    } else if (frame->best_effort_timestamp != AV_NOPTS_VALUE) {
+        output_frame.pts = frame->best_effort_timestamp;
+    } else {
+        output_frame.pts = AV_NOPTS_VALUE;
+    }
+
+    if (output_frame.pts != AV_NOPTS_VALUE && codec_ctx_ && codec_ctx_->time_base.den != 0) {
+        output_frame.timestamp = output_frame.pts * av_q2d(codec_ctx_->time_base);
+    } else {
+        output_frame.timestamp = 0.0;
+    }
+}
+
+bool VideoDecoder::ExportFrame(AVFrame* decoded, model::FrameData& output_frame) {
     // 统一落到 sw_frame_: 硬件帧下载到系统内存, 软件帧直接接管。
     // 下游(渲染 / 宏块 / 画质分析)只读它, 拿到的永远是可 CPU 读的帧。
     AVFrame* src_frame = PrepareSwFrame(decoded);
@@ -345,32 +471,7 @@ bool VideoDecoder::ReceiveFrame(model::FrameData& output_frame) {
         return false;
     }
 
-    // 队列里那一帧已被接管(软件路径 move 走、硬件路径已下载完), 出队并释放空壳;
-    // decoded == frame_ 时不走这里 —— 它的生命周期归解码器。
-    if (decoded != frame_) {
-        pending_frames_.pop_front();
-        av_frame_free(&decoded);
-    }
-
-    // 复制帧数据
-    output_frame.Clear();
-
-    output_frame.width = src_frame->width;
-    output_frame.height = src_frame->height;
-    output_frame.format = src_frame->format;
-    if (src_frame->pts != AV_NOPTS_VALUE) {
-        output_frame.pts = src_frame->pts;
-    } else if (src_frame->best_effort_timestamp != AV_NOPTS_VALUE) {
-        output_frame.pts = src_frame->best_effort_timestamp;
-    } else {
-        output_frame.pts = AV_NOPTS_VALUE;
-    }
-
-    if (output_frame.pts != AV_NOPTS_VALUE && codec_ctx_->time_base.den != 0) {
-        output_frame.timestamp = output_frame.pts * av_q2d(codec_ctx_->time_base);
-    } else {
-        output_frame.timestamp = 0.0;
-    }
+    FillFrameInfo(src_frame, output_frame);
 
     const AVPixFmtDescriptor* desc = av_pix_fmt_desc_get(static_cast<AVPixelFormat>(src_frame->format));
 

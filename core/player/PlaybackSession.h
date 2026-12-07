@@ -97,6 +97,10 @@ public:
         std::function<void()> on_refresh_frame;
         // 音视频时间戳对齐采样(audio_ts, video_ts, 以音频为锚)
         std::function<void(double, double, bool)> on_sync_sample;
+        // 分析侧这一帧是否必须拿到 CPU 像素（场景切换 / 画面质量 / 宏块都要读像素）。
+        // 返回 false 时硬解帧留在显存里由 GPU 转成图像，省掉整幅 NV12 的下载；
+        // 任何需要像素的分析开着，就必须回答 true —— 否则那些分析器会拿到空指针。
+        std::function<bool()> wants_cpu_pixels;
     };
 
     explicit PlaybackSession(QObject* parent = nullptr);

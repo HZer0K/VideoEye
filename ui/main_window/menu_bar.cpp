@@ -133,6 +133,18 @@ MenuBarActions BuildMenuBar(QMenuBar* bar, const MenuBarDeps& deps) {
         deps.set_seek_mode(static_cast<model::SeekMode>(action->data().toInt()));
     });
 
+    // 硬件解码（GPU）。解码器在打开媒体时创建，所以这条只对"下一次打开"生效。
+    playback_menu->addSeparator();
+    QAction* act_hw_decode = playback_menu->addAction(QObject::tr("硬件解码（GPU）"));
+    act_hw_decode->setCheckable(true);
+    act_hw_decode->setChecked(deps.hardware_decoding_enabled);
+    act_hw_decode->setToolTip(QObject::tr("优先使用显卡解码；解码出的帧在显存里直接转成画面。\n"
+                                          "打开新的媒体后生效。"));
+    QObject::connect(act_hw_decode, &QAction::toggled, [deps](bool checked) {
+        if (deps.set_hardware_decoding)
+            deps.set_hardware_decoding(checked);
+    });
+
     return actions;
 }
 

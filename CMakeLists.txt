@@ -649,7 +649,8 @@ target_link_libraries(VideoEyePlayback
 )
 if(WIN32)
     # WASAPI: CoCreateInstance 在 ole32
-    target_link_libraries(VideoEyePlayback PRIVATE ole32)
+    # D3D11 视频转换(D3D11VideoConverter): 硬解帧在显存里直接 NV12 -> BGRA
+    target_link_libraries(VideoEyePlayback PRIVATE ole32 d3d11 dxgi)
 elseif(APPLE)
     find_library(AUDIOTOOLBOX_FRAMEWORK AudioToolbox)
     if(AUDIOTOOLBOX_FRAMEWORK)
