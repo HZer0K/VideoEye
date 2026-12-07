@@ -12,8 +12,10 @@
 #include <QTimer>
 #include <QWheelEvent>
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstddef>
+#include <cstdio>
 
 namespace videoeye {
 namespace ui {
@@ -804,8 +806,22 @@ void VideoWidget::EnsureScaledFrame() {
         return;
     }
     // 显示尺寸与帧尺寸一致时直接引用原帧（QImage 隐式共享，不复制像素）。
+    const auto scale_begin = std::chrono::steady_clock::now();
     scaled_frame_ =
         (target == frame_.size()) ? frame_ : frame_.scaled(target, Qt::IgnoreAspectRatio, Qt::SmoothTransformation);
+    if (target != frame_.size()) {
+        scale_stat_ms_ +=
+            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - scale_begin).count();
+        if (++scale_stat_count_ >= 120) {
+            char message[192];
+            std::snprintf(message, sizeof(message), "UI 平滑缩放耗时(平均 ms, %d 次): %.2f  %dx%d -> %dx%d",
+                          scale_stat_count_, scale_stat_ms_ / scale_stat_count_, frame_.width(), frame_.height(),
+                          target.width(), target.height());
+            LOG_INFO(message);
+            scale_stat_ms_ = 0.0;
+            scale_stat_count_ = 0;
+        }
+    }
     scaled_rect_ =
         QRect((width() - target.width()) / 2, (height() - target.height()) / 2, target.width(), target.height());
 }

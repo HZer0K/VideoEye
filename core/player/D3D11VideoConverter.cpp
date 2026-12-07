@@ -3,7 +3,9 @@
 #ifdef _WIN32
 
 #include <atomic>
+#include <chrono>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <mutex>
 #include <string>
@@ -30,6 +32,18 @@ void SafeRelease(T*& p) {
         p->Release();
         p = nullptr;
     }
+}
+
+using SteadyClock = std::chrono::steady_clock;
+
+double MsBetween(const SteadyClock::time_point& from, const SteadyClock::time_point& to) {
+    return std::chrono::duration<double, std::milli>(to - from).count();
+}
+
+std::string Ms2(double value) {
+    char buffer[32];
+    std::snprintf(buffer, sizeof(buffer), "%.2f", value);
+    return buffer;
 }
 
 // 帧的颜色描述是否落在本转换器能正确表达的 SDR / BT.601 / BT.709 范围内。
@@ -105,6 +119,16 @@ public:
 
     // 一次性失败(驱动不支持 / 格式不对)后停止重试: 每帧重试只会刷日志与拖慢解码。
     std::atomic<bool> disabled{false};
+
+    // 分段耗时(毫秒累计) + 帧计数: 每 120 帧打一条平均日志。
+    // 目的只有一个 —— 判断瓶颈在准备/Blt/拷贝/回读等待/内存拷贝中的哪一段,
+    // 不要凭感觉优化。
+    double stat_prepare_ms = 0.0;
+    double stat_blt_ms = 0.0;
+    double stat_copy_ms = 0.0;
+    double stat_map_ms = 0.0;
+    double stat_memcpy_ms = 0.0;
+    int stat_frames = 0;
 
     std::mutex mutex;
 
@@ -318,6 +342,7 @@ QImage D3D11VideoConverter::Convert(const AVFrame* hw_frame, int output_width, i
     if (!impl_->EnsureOutput(output_width, output_height))
         return {};
 
+    const auto prepare_begin = SteadyClock::now();
     D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC input_view_desc = {};
     input_view_desc.FourCC = 0;
     input_view_desc.ViewDimension = D3D11_VPIV_DIMENSION_TEXTURE2D;
@@ -362,6 +387,7 @@ QImage D3D11VideoConverter::Convert(const AVFrame* hw_frame, int output_width, i
     video_context->VideoProcessorSetStreamDestRect(impl_->processor, 0, TRUE, &dest_rect);
     video_context->VideoProcessorSetOutputTargetRect(impl_->processor, FALSE, nullptr);
 
+    const auto blt_begin = SteadyClock::now();
     D3D11_VIDEO_PROCESSOR_STREAM stream = {};
     stream.Enable = TRUE;
     stream.OutputIndex = 0;
@@ -376,7 +402,10 @@ QImage D3D11VideoConverter::Convert(const AVFrame* hw_frame, int output_width, i
         return {};
     }
 
+    const auto copy_begin = SteadyClock::now();
     impl_->device_context->CopyResource(impl_->staging_texture, impl_->output_texture);
+
+    const auto map_begin = SteadyClock::now();
     D3D11_MAPPED_SUBRESOURCE mapped = {};
     hr = impl_->device_context->Map(impl_->staging_texture, 0, D3D11_MAP_READ, 0, &mapped);
     if (FAILED(hr) || !mapped.pData) {
@@ -384,6 +413,7 @@ QImage D3D11VideoConverter::Convert(const AVFrame* hw_frame, int output_width, i
         return {};
     }
 
+    const auto memcpy_begin = SteadyClock::now();
     QImage image(output_width, output_height, QImage::Format_ARGB32);
     if (!image.isNull()) {
         const int row_bytes = output_width * 4;
@@ -393,6 +423,26 @@ QImage D3D11VideoConverter::Convert(const AVFrame* hw_frame, int output_width, i
         }
     }
     impl_->device_context->Unmap(impl_->staging_texture, 0);
+    const auto memcpy_end = SteadyClock::now();
+
+    impl_->stat_prepare_ms += MsBetween(prepare_begin, blt_begin);
+    impl_->stat_blt_ms += MsBetween(blt_begin, copy_begin);
+    impl_->stat_copy_ms += MsBetween(copy_begin, map_begin);
+    impl_->stat_map_ms += MsBetween(map_begin, memcpy_begin);
+    impl_->stat_memcpy_ms += MsBetween(memcpy_begin, memcpy_end);
+    if (++impl_->stat_frames >= 120) {
+        const double frames = static_cast<double>(impl_->stat_frames);
+        LOG_INFO("GPU 转换耗时(平均 ms, " + std::to_string(impl_->stat_frames) +
+                 " 帧): 准备=" + Ms2(impl_->stat_prepare_ms / frames) + " Blt=" + Ms2(impl_->stat_blt_ms / frames) +
+                 " 拷贝=" + Ms2(impl_->stat_copy_ms / frames) + " 回读等待=" + Ms2(impl_->stat_map_ms / frames) +
+                 " 内存拷贝=" + Ms2(impl_->stat_memcpy_ms / frames));
+        impl_->stat_prepare_ms = 0.0;
+        impl_->stat_blt_ms = 0.0;
+        impl_->stat_copy_ms = 0.0;
+        impl_->stat_map_ms = 0.0;
+        impl_->stat_memcpy_ms = 0.0;
+        impl_->stat_frames = 0;
+    }
     return image;
 }
 

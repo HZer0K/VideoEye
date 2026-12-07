@@ -167,6 +167,10 @@ private:
     QImage scaled_frame_; // 已按控件尺寸缩放好的帧（1:1 绘制）
     QRect scaled_rect_;   // scaled_frame_ 在控件中的居中矩形
     bool scaled_valid_ = false;
+    // 平滑缩放的耗时统计（每 120 次打一条日志）。4K 帧的 SmoothTransformation 跑在
+    // UI 线程上, 很可能是端到端最贵的一段, 需要和 GPU 回读链的分段耗时一起看。
+    double scale_stat_ms_ = 0.0;
+    int scale_stat_count_ = 0;
 
     // 缩放/平移状态（相对"适应窗口"的倍率 + 控件像素偏移）
     double zoom_ = 1.0;
