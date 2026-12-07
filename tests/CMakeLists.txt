@@ -378,6 +378,21 @@ target_link_libraries(test_media_file_filter PRIVATE Qt6::Core)
 add_test(NAME MediaFileFilterTests COMMAND test_media_file_filter)
 
 # ============================================================
+# 测试 1c: 拖放打开媒体文件的判定口径 (ui/main_window/drop_open.h)
+#
+# 回归点: 拖放的判定全在 dragEnter / dropEvent 里，错了不会崩 —— 拖进去没反应、
+# 打开了拖进来的网页链接或目录、多文件时挑错文件。扩展名判定必须与「打开媒体
+# 文件」对话框同源（派生自 FormatDetector），另抄一份就会漂移。
+# 只造 QMimeData / QUrl 数据、不建 QWidget，所以只链 Qt6::Core。
+# ============================================================
+videoeye_add_test(test_drop_open
+    unit/test_drop_open.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/../core/analysis/orchestration/FormatDetector.cpp
+)
+target_link_libraries(test_drop_open PRIVATE Qt6::Core)
+add_test(NAME DropOpenTests COMMAND test_drop_open)
+
+# ============================================================
 # 测试 2: PerfMetrics (长期性能指标口径)
 #
 # 只链 infrastructure（纯 stdlib，不碰 Qt 业务逻辑），不整层拉 core ——

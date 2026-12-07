@@ -15,6 +15,9 @@
 #include "ui/main_window/window_layout.h"
 
 class QCloseEvent;
+class QDragEnterEvent;
+class QDragMoveEvent;
+class QDropEvent;
 class QLabel;
 class QListWidget;
 class QPushButton;
@@ -111,6 +114,11 @@ private:
 protected:
     void showEvent(QShowEvent* event) override;
     void resizeEvent(QResizeEvent* event) override;
+    // 拖放打开：把本地媒体文件拖进窗口就播（等价于「文件 > 打开媒体文件」）。
+    // 判定口径在 ui/main_window/drop_open.h（纯函数，可单测），本窗口只接事件。
+    void dragEnterEvent(QDragEnterEvent* event) override;
+    void dragMoveEvent(QDragMoveEvent* event) override;
+    void dropEvent(QDropEvent* event) override;
     // 关窗前先让 FFmpeg 工作台确认：有任务在跑时停干净再走。
     // 不接这一道，关窗就只剩执行器析构里的 kill() —— 得到一个缺索引的 mp4。
     void closeEvent(QCloseEvent* event) override; // 成员变量

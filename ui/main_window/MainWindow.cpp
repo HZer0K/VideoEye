@@ -11,6 +11,7 @@
 #include "ui/main_window/OpenSessionController.h"
 #include "ui/main_window/OverviewPage.h"
 #include "ui/main_window/ScanTaskBar.h"
+#include "ui/main_window/drop_open.h"
 #include "ui/main_window/media_file_filter.h"
 #include "ui/main_window/menu_bar.h"
 #include "ui/main_window/navigation_model.h"
@@ -34,6 +35,9 @@
 #include <QCloseEvent>
 #include <QCoreApplication>
 #include <QDebug>
+#include <QDragEnterEvent>
+#include <QDragMoveEvent>
+#include <QDropEvent>
 #include <QFileDialog>
 #include <QGroupBox>
 #include <QGuiApplication>
@@ -136,6 +140,11 @@ MainWindow::MainWindow(QWidget* parent)
 
     // 应用深色主题
     theme::applyDarkTheme();
+
+    // 拖放打开媒体文件。只在本窗口接：子控件都没登记 acceptDrops，
+    // Qt 会沿父链把拖放事件递到最近一个声明接受的窗口（见 QWidgetWindow 的
+    // findDnDTarget），所以拖到视频区/侧栏/内容区都落到本窗口。
+    setAcceptDrops(true);
 
     SetupUI();
     SetupMenuBar();
@@ -545,6 +554,54 @@ void MainWindow::showEvent(QShowEvent* event) {
 void MainWindow::resizeEvent(QResizeEvent* event) {
     QMainWindow::resizeEvent(event);
     UpdateMinimumWindowSize();
+}
+
+void MainWindow::dragEnterEvent(QDragEnterEvent* event) {
+    // 拖放是「打开媒体文件」的另一种输入方式：只判断"有没有可打开的本地文件"，
+    // 具体打开哪个交给 PlanDropOpen（与对话框过滤器同一份扩展名事实源）。
+    // 不接受的话光标就是禁止符号，用户不用松手就知道这里放不进去。
+    if (event->mimeData() && !LocalFilePathsFromDrop(*event->mimeData()).isEmpty()) {
+        event->acceptProposedAction();
+        return;
+    }
+    event->ignore();
+}
+
+void MainWindow::dragMoveEvent(QDragMoveEvent* event) {
+    // QWidget 的默认实现不表态；不显式 accept 的话 dropEvent 根本不会到来。
+    if (event->mimeData() && !LocalFilePathsFromDrop(*event->mimeData()).isEmpty()) {
+        event->acceptProposedAction();
+        return;
+    }
+    event->ignore();
+}
+
+void MainWindow::dropEvent(QDropEvent* event) {
+    if (!event->mimeData()) {
+        event->ignore();
+        return;
+    }
+    const DropOpenPlan plan = PlanDropOpen(*event->mimeData());
+    if (plan.source.isEmpty()) {
+        // 多个文件且没有一个认得的扩展名：不猜，也不静默 —— 状态栏说明原因。
+        event->ignore();
+        if (statusBar()) {
+            statusBar()->showMessage(tr("拖放的内容里没有可打开的媒体文件"), 5000);
+        }
+        return;
+    }
+    event->acceptProposedAction();
+
+    // 一次只打开一个：拖进来多个文件时打开第一个受支持的，并把规则说清楚，
+    // 否则用户会以为"只播了一个"是漏了。
+    if (plan.dropped_file_count > 1 && statusBar()) {
+        statusBar()->showMessage(tr("一次只能打开一个文件，已打开：%1").arg(QFileInfo(plan.source).fileName()), 5000);
+    }
+    // 与菜单/工作台同一个入口：换媒体复位、异步收尾、分析面板登记都在
+    // OpenSessionController 里，这里不另写一套。
+    if (!OpenMedia(plan.source, /*autoplay=*/true) && statusBar()) {
+        statusBar()->showMessage(tr("打不开这个文件: %1").arg(plan.source), 8000);
+    }
 }
 
 void MainWindow::SetupMenuBar() {

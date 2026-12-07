@@ -24,11 +24,14 @@
 #include <QApplication>
 #include <QCoreApplication>
 #include <QDir>
+#include <QDragEnterEvent>
+#include <QDropEvent>
 #include <QElapsedTimer>
 #include <QEventLoop>
 #include <QFile>
 #include <QFileInfo>
 #include <QImage>
+#include <QMimeData>
 #include <QPixmap>
 #include <QPushButton>
 #include <QSettings>
@@ -36,6 +39,7 @@
 #include <QTemporaryDir>
 #include <QTextEdit>
 #include <QThread>
+#include <QUrl>
 
 #include <functional>
 #include <string>
@@ -183,6 +187,46 @@ TEST(MainWindowE2E, OpensRealMediaAndShowsParseResult) {
         },
         kOpenBudgetMs))
         << "媒体信息一直停在占位文案: " << info->toPlainText().left(120).toStdString();
+}
+
+// 拖放打开：把语料文件包成真实的 dragEnter / drop 事件发给主窗口。这条接线断了
+// 不会崩，只是"拖进去没反应" —— dragEnter 不接受时连 drop 都不会到来。
+// 打开本身复用 OpenMedia 链路，状态栏/应用栏/首页必须与菜单打开时一致。
+TEST(MainWindowE2E, DropLocalMediaFileOpensIt) {
+    EnsureApp();
+    ResetSettingsForTest();
+    MainWindow window;
+    window.show();
+    QApplication::processEvents();
+
+    Observers obs;
+    ASSERT_TRUE(obs.Attach(window));
+
+    const QString mp4 = CorpusPath("container/real_h264_aac_faststart.mp4");
+    ASSERT_TRUE(QFileInfo::exists(mp4)) << mp4.toStdString();
+
+    QMimeData mime;
+    mime.setUrls({QUrl::fromLocalFile(mp4)});
+
+    QDragEnterEvent enter(QPoint(20, 20), Qt::CopyAction, &mime, Qt::LeftButton, Qt::NoModifier);
+    QApplication::sendEvent(&window, &enter);
+    ASSERT_TRUE(enter.isAccepted()) << "主窗口没有接受本地媒体文件的拖入";
+
+    QDropEvent drop(QPointF(20, 20), Qt::CopyAction, &mime, Qt::LeftButton, Qt::NoModifier);
+    QApplication::sendEvent(&window, &drop);
+    ASSERT_TRUE(drop.isAccepted()) << "drop 事件没有被主窗口接受";
+
+    // 拖放是 autoplay=true：1.2s 的样本可能在我们轮询前就播完并把状态栏改成
+    // 「已停止」，所以判据不盯状态栏文案，而看打开链路留下的稳定事实 ——
+    // 应用栏媒体路径与应用首页的文件登记。
+    ASSERT_TRUE(PumpUntil(
+        [&]() {
+            return obs.media_path->FullText().contains(QStringLiteral("real_h264_aac_faststart.mp4")) &&
+                   obs.overview->HasFile();
+        },
+        kOpenBudgetMs))
+        << "拖放后没有走打开链路，应用栏媒体路径: " << obs.media_path->FullText().toStdString();
+    EXPECT_FALSE(obs.media_path->FullText().contains(QStringLiteral("无法播放")));
 }
 
 TEST(MainWindowE2E, StillImageRemainsVisibleUntilStopped) {
