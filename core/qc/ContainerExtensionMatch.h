@@ -55,11 +55,14 @@ inline const std::multimap<std::string, std::string>& ExtensionAliasMap() {
         {"m1v", "mpegvideo"},
         {"mpv", "mpegvideo"},
         // --- ISOBMFF 家族：解复用器名是 "mov,mp4,m4a,3gp,3g2,mj2" ---
-        // 该 token 列表里没有 m4v，也没有 f4v（fMP4）/ m4b（有声书）/ m4p（DRM）。
+        // 该 token 列表里没有 m4v，也没有 f4v（fMP4）/ m4b（有声书）/ m4p（DRM）
+        // / m4r（铃声）/ mp4a（编解码器名当扩展名）。
         {"m4v", "mov"},
         {"m4b", "mov"},
         {"m4p", "mov"},
         {"m4r", "mov"},
+        // .mp4a 是编解码器名当扩展名，解复用器同样是 mov 家族。
+        {"mp4a", "mov"},
         {"f4v", "mov"},
         // --- ASF 家族 ---
         {"wmv", "asf"},

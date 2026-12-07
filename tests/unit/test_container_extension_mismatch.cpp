@@ -51,7 +51,7 @@ struct ExtensionFamily {
 const std::vector<ExtensionFamily>& Families() {
     static const std::vector<ExtensionFamily> kFamilies = {
         {kMovName,
-         {"mp4", "m4v", "m4a", "m4b", "m4p", "m4r", "f4v", "mov", "mj2", "3gp", "3g2", "avif", "heic", "heif"}},
+         {"mp4", "m4v", "m4a", "m4b", "m4p", "m4r", "mp4a", "f4v", "mov", "mj2", "3gp", "3g2", "avif", "heic", "heif"}},
         {"matroska,webm", {"mkv", "mka", "mk3d", "webm"}},
         {"mpegts", {"ts", "mts", "m2ts", "tts", "m2t"}},
         {"avi", {"avi"}},

@@ -147,6 +147,14 @@ TEST(FormatDetectorTest, fallsBackToExtensionForNewFormats) {
         {"clip.aiff", videoeye::model::ContainerFormat::AIFF},
         {"clip.aifc", videoeye::model::ContainerFormat::AIFF},
         {"clip.caf", videoeye::model::ContainerFormat::CAF},
+        // ISOBMFF 变体与 Speex：以前要么被当成"无容器纯音频"，要么根本不认识
+        {"clip.3gp", videoeye::model::ContainerFormat::MP4},
+        {"clip.3g2", videoeye::model::ContainerFormat::MP4},
+        {"clip.m4b", videoeye::model::ContainerFormat::MP4},
+        {"clip.m4p", videoeye::model::ContainerFormat::MP4},
+        {"clip.m4r", videoeye::model::ContainerFormat::MP4},
+        {"clip.mp4a", videoeye::model::ContainerFormat::MP4},
+        {"clip.spx", videoeye::model::ContainerFormat::OGG},
     };
 
     for (const auto& c : cases) {
@@ -534,6 +542,14 @@ TEST(FormatDetectorExtensionsTest, audioExtensionsCoverNonContainerAudioFormats)
     for (const char* ext : moved_to_container) {
         EXPECT_TRUE(media_set.count(ext) > 0) << "." << ext << " 已有专用解析器，应登记进容器扩展名表";
         EXPECT_EQ(0u, audio_set.count(ext)) << "." << ext << " 已在容器表里, 不该在 AudioExtensions 重复登记";
+    }
+
+    // MP4 封装的音频变体：m4b/m4p 以前被误登记成"没有容器层"，现在和 m4a 一样
+    // 走 MP4 解析器；m4r / mp4a / 3gp / 3g2 是同一家族的补充变体。
+    const char* isobmff_variants[] = {"m4b", "m4p", "m4r", "mp4a", "3gp", "3g2"};
+    for (const char* ext : isobmff_variants) {
+        EXPECT_TRUE(media_set.count(ext) > 0) << "." << ext << " 是 ISOBMFF，应登记进容器扩展名表";
+        EXPECT_EQ(0u, audio_set.count(ext)) << "." << ext << " 是 MP4 容器, 不该在 AudioExtensions 登记";
     }
     for (const std::string& ext : audio) {
         EXPECT_EQ(0u, media_set.count(ext)) << "." << ext << " 已在容器表里, 不该在 AudioExtensions 重复登记";

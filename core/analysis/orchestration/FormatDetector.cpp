@@ -38,6 +38,18 @@ const std::vector<ExtensionEntry>& ExtensionTable() {
         {"mp4", ContainerFormat::MP4},
         {"m4v", ContainerFormat::MP4},
         {"m4a", ContainerFormat::MP4},
+        // 有声书 / DRM 标记的 AAC / iPhone 铃声都是 MP4 封装（ftyp + moov/trak），
+        // 以前 m4b / m4p 被当成"没有容器层的纯音频"登记在 AudioExtensions，
+        // 结果结构页只能看 FFmpeg 通用信息。它们和 m4a 走同一个解析器。
+        {"m4b", ContainerFormat::MP4},
+        {"m4p", ContainerFormat::MP4},
+        {"m4r", ContainerFormat::MP4},
+        // .mp4a 是 MPEG-4 Audio 的编解码器名当扩展名，实际文件是 ISOBMFF。
+        {"mp4a", ContainerFormat::MP4},
+        // 3GPP / 3GPP2 媒体文件同样是 ISOBMFF（major_brand 为 3gp*/3g2*），
+        // 魔数本来就会落到 MP4，这里补扩展名兜底，让无 ftyp 的样本也能分发。
+        {"3gp", ContainerFormat::MP4},
+        {"3g2", ContainerFormat::MP4},
         {"f4v", ContainerFormat::MP4},
         {"mov", ContainerFormat::MOV},
         // Matroska 家族（mka 是纯音频 MKV，结构完全一致）
@@ -59,6 +71,7 @@ const std::vector<ExtensionEntry>& ExtensionTable() {
         {"oga", ContainerFormat::OGG},
         {"ogv", ContainerFormat::OGG},
         {"opus", ContainerFormat::OGG}, // .opus 就是 Ogg 封装的 Opus
+        {"spx", ContainerFormat::OGG},  // Speex 语音同样是 Ogg 封装
         // 纯音频容器：这些格式已有专用结构解析器（AudioStructureAnalyzer），
         // 不再落在 AudioExtensions() 的 FFmpeg 通用路径里。
         {"wav", ContainerFormat::WAV},
@@ -775,7 +788,6 @@ const std::vector<std::string>& FormatDetector::AudioExtensions() {
         "wv",           // WavPack
         "ape",          // Monkey's Audio
         "tta", "tak",   // TTA / TAK 无损
-        "m4b", "m4p",   // 有声书 / DRM 标记的 AAC
         "amr", "awb",   // AMR-NB / AMR-WB
         "au",  "snd",   // Sun/NeXT AU
         "w64",          // Sony Wave64
