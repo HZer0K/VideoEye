@@ -257,7 +257,10 @@ std::vector<model::DiagnosticIssue> CheckAudioRules(const model::QcRule& rule, c
         rule.id == "audio.loudness.range" || rule.id == "audio.true_peak" || rule.id == "audio.clipping" ||
         rule.id == "audio.silence.longest" || rule.id == "audio.silence.ratio" || rule.id == "audio.dc_offset" ||
         rule.id == "audio.phase_correlation" || rule.id == "audio.metadata.layout" ||
-        rule.id == "audio.metadata.duration_mismatch" || rule.id == "audio.qc.incomplete") {
+        rule.id == "audio.metadata.duration_mismatch" || rule.id == "audio.qc.incomplete" ||
+        rule.id == "audio.dynamic_range.low" || rule.id == "audio.dual_mono" ||
+        rule.id == "audio.channel.center_silent" || rule.id == "audio.channel.lfe_silent" ||
+        rule.id == "audio.dropout" || rule.id == "audio.click") {
         const model::DimensionStatus* dimension = result.FindDimension(model::AnalysisDimension::AudioQc);
 
         // 覆盖/失败规则要**先于** analyzed 守卫：全部解码失败时 analyzed=false，
@@ -454,6 +457,67 @@ std::vector<model::DiagnosticIssue> CheckAudioRules(const model::QcRule& rule, c
                                                 prefix + detail + "音频 " +
                                                     FormatValue(qc.metadata.stream_duration_seconds, 2) + " 秒。",
                                                 model::TimeRange::Global(), audio_stream));
+                }
+            } else if (rule.id == "audio.dynamic_range.low") {
+                // 少于 5 个 3 s 块（15 s）不判定：短素材的 DR 没有统计意义。
+                if (qc.dr_block_count >= 5 && qc.dynamic_range_dr > 0.0 && Triggered(rule, qc.dynamic_range_dr)) {
+                    issues.push_back(make_issue(qc.dynamic_range_dr,
+                                                prefix + "TT DR 为 " + FormatValue(qc.dynamic_range_dr, 1) +
+                                                    " dB（峰值-响度比 " + FormatValue(qc.peak_to_loudness_ratio_lu, 1) +
+                                                    " LU，阈值 " + ThresholdText(rule) + "）。",
+                                                model::TimeRange::Global(), audio_stream));
+                }
+            } else if (rule.id == "audio.dual_mono") {
+                if (qc.dual_mono_detected) {
+                    issues.push_back(make_issue(qc.dual_mono_ratio * 100.0,
+                                                prefix + "左右声道几乎完全相同（双单声道，匹配块占比 " +
+                                                    FormatValue(qc.dual_mono_ratio * 100.0, 1) + "%）。",
+                                                model::TimeRange::Global(), audio_stream));
+                }
+            } else if (rule.id == "audio.channel.center_silent") {
+                if (qc.center_silent) {
+                    std::string name = "中置";
+                    if (qc.center_channel >= 0 && qc.center_channel < static_cast<int>(qc.channels.size()) &&
+                        !qc.channels[static_cast<size_t>(qc.center_channel)].name.empty()) {
+                        name += "（" + qc.channels[static_cast<size_t>(qc.center_channel)].name + "）";
+                    }
+                    issues.push_back(make_issue(1.0, prefix + name + "声道整轨无信号，而其它声道有信号。",
+                                                model::TimeRange::Global(), audio_stream));
+                }
+            } else if (rule.id == "audio.channel.lfe_silent") {
+                if (qc.lfe_silent) {
+                    std::string name = "LFE";
+                    if (qc.lfe_channel >= 0 && qc.lfe_channel < static_cast<int>(qc.channels.size()) &&
+                        !qc.channels[static_cast<size_t>(qc.lfe_channel)].name.empty()) {
+                        name += "（" + qc.channels[static_cast<size_t>(qc.lfe_channel)].name + "）";
+                    }
+                    issues.push_back(
+                        make_issue(1.0, prefix + name + "声道整轨无信号。", model::TimeRange::Global(), audio_stream));
+                }
+            } else if (rule.id == "audio.dropout") {
+                if (qc.dropout_event_count > 0) {
+                    const double first = qc.dropout_events.empty() ? 0.0 : qc.dropout_events.front().start_seconds;
+                    issues.push_back(make_issue(static_cast<double>(qc.dropout_event_count),
+                                                prefix + "检测到 " + std::to_string(qc.dropout_event_count) +
+                                                    " 处短促掉音（共 " + FormatValue(qc.dropout_total_seconds, 2) +
+                                                    " 秒，首次出现于 " + FormatValue(first, 2) + " 秒）。",
+                                                model::TimeRange::At(first), audio_stream,
+                                                static_cast<int>(qc.dropout_event_count)));
+                }
+            } else if (rule.id == "audio.click") {
+                if (qc.click_event_count > 0) {
+                    const double first = qc.click_events.empty() ? 0.0 : qc.click_events.front().timestamp_seconds;
+                    double peak_amplitude = 0.0;
+                    for (const auto& event : qc.click_events) {
+                        if (event.amplitude > peak_amplitude)
+                            peak_amplitude = event.amplitude;
+                    }
+                    issues.push_back(
+                        make_issue(static_cast<double>(qc.click_event_count),
+                                   prefix + "检测到 " + std::to_string(qc.click_event_count) + " 处采样级脉冲（最大 " +
+                                       FormatValue(model::AmplitudeToDb(peak_amplitude), 1) + " dBFS，首次出现于 " +
+                                       FormatValue(first, 2) + " 秒）。",
+                                   model::TimeRange::At(first), audio_stream, static_cast<int>(qc.click_event_count)));
                 }
             }
         }

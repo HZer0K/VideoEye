@@ -207,6 +207,131 @@ TEST(AudioQcRulesTest, AudioIssuesLowerTheScore) {
 }
 
 // ---------------------------------------------------------------------------
+// 动态范围 / 混音配置 / 短促异常（第一梯队新增规则）
+// ---------------------------------------------------------------------------
+
+TEST(AudioQcRulesTest, CompressedMaterialTriggersDynamicRangeRule) {
+    // 满刻度正弦：DR ≈ 3 dB、PLR ≈ 3 LU，属于"几乎贴顶"的形态
+    const auto result = BuildResult(1, kSampleRate * 20, 1.0);
+    videoeye::qc::QcRuleEngine engine;
+    const model::QcReport report = engine.Evaluate(result);
+
+    model::DiagnosticIssue issue;
+    ASSERT_TRUE(HasIssue(report, "audio.dynamic_range.low", &issue));
+    EXPECT_EQ(issue.severity, model::IssueSeverity::Info);
+    EXPECT_NEAR(issue.metric_value, 3.0, 0.6);
+}
+
+TEST(AudioQcRulesTest, DualMonoTriggersRule) {
+    const auto result = BuildResult(2, kSampleRate * 4, 0.1); // 两声道同相且完全相同
+    videoeye::qc::QcRuleEngine engine;
+    const model::QcReport report = engine.Evaluate(result);
+    EXPECT_TRUE(HasIssue(report, "audio.dual_mono"));
+}
+
+TEST(AudioQcRulesTest, SilentCenterAndLfeTriggerRules) {
+    constexpr int channels = 6;
+    constexpr int frames = kSampleRate * 3;
+    std::vector<std::vector<float>> planes(static_cast<size_t>(channels),
+                                           std::vector<float>(static_cast<size_t>(frames), 0.0f));
+    for (int c : {0, 1, 4, 5}) {
+        auto& plane = planes[static_cast<size_t>(c)];
+        for (int i = 0; i < frames; ++i) {
+            const double t = static_cast<double>(i) / kSampleRate;
+            plane[static_cast<size_t>(i)] = static_cast<float>(0.1 * std::sin(2.0 * kPi * 1000.0 * t));
+        }
+    }
+    std::vector<const float*> ptrs(static_cast<size_t>(channels));
+    for (int c = 0; c < channels; ++c)
+        ptrs[static_cast<size_t>(c)] = planes[static_cast<size_t>(c)].data();
+
+    const std::vector<model::AudioChannelInfo> info = {
+        model::AudioChannelInfo("FL", model::AudioChannelRole::Front),
+        model::AudioChannelInfo("FR", model::AudioChannelRole::Front),
+        model::AudioChannelInfo("C", model::AudioChannelRole::Front),
+        model::AudioChannelInfo("LFE", model::AudioChannelRole::LowFrequency),
+        model::AudioChannelInfo("Ls", model::AudioChannelRole::Surround),
+        model::AudioChannelInfo("Rs", model::AudioChannelRole::Surround)};
+
+    videoeye::AudioQcAnalyzer analyzer;
+    analyzer.Reset();
+    analyzer.SetStreamInfo(kSampleRate, channels, "fltp", 32);
+    analyzer.SetChannelInfo(info);
+    analyzer.OnSamples(ptrs.data(), frames, 0.0);
+
+    model::AnalysisResult result;
+    result.file_path = "silent_center.wav";
+    result.audio_qc = analyzer.Finish();
+
+    videoeye::qc::QcRuleEngine engine;
+    const model::QcReport report = engine.Evaluate(result);
+    EXPECT_TRUE(HasIssue(report, "audio.channel.center_silent"));
+    EXPECT_TRUE(HasIssue(report, "audio.channel.lfe_silent"));
+}
+
+namespace {
+
+// 单声道 3 s / 440 Hz，可选在 1.000~1.037 s 制造短洞或插入单个采样级脉冲
+model::AnalysisResult BuildShortEventResult(bool dropout, bool click) {
+    constexpr int frames = kSampleRate * 3;
+    std::vector<float> plane(static_cast<size_t>(frames), 0.0f);
+    for (int i = 0; i < frames; ++i) {
+        const double t = static_cast<double>(i) / kSampleRate;
+        plane[static_cast<size_t>(i)] = static_cast<float>(0.1 * std::sin(2.0 * kPi * 440.0 * t));
+    }
+    if (dropout) {
+        for (int i = kSampleRate; i < kSampleRate + static_cast<int>(0.037 * kSampleRate); ++i)
+            plane[static_cast<size_t>(i)] = 0.0f;
+    }
+    if (click) {
+        plane[static_cast<size_t>(kSampleRate * 3 / 2)] = 0.8f;
+    }
+    const float* ptrs[1] = {plane.data()};
+
+    videoeye::AudioQcAnalyzer analyzer;
+    analyzer.Reset();
+    analyzer.SetStreamInfo(kSampleRate, 1, "fltp", 32);
+    analyzer.OnSamples(ptrs, frames, 0.0);
+
+    model::AnalysisResult result;
+    result.file_path = "short_event.wav";
+    result.audio_qc = analyzer.Finish();
+    return result;
+}
+
+} // namespace
+
+TEST(AudioQcRulesTest, DropoutTriggersRule) {
+    const auto result = BuildShortEventResult(true, false);
+    videoeye::qc::QcRuleEngine engine;
+    const model::QcReport report = engine.Evaluate(result);
+
+    model::DiagnosticIssue issue;
+    ASSERT_TRUE(HasIssue(report, "audio.dropout", &issue));
+    EXPECT_EQ(issue.severity, model::IssueSeverity::Warning);
+    EXPECT_GE(issue.occurrence_count, 1);
+}
+
+TEST(AudioQcRulesTest, ClickTriggersRule) {
+    const auto result = BuildShortEventResult(false, true);
+    videoeye::qc::QcRuleEngine engine;
+    const model::QcReport report = engine.Evaluate(result);
+
+    model::DiagnosticIssue issue;
+    ASSERT_TRUE(HasIssue(report, "audio.click", &issue));
+    EXPECT_EQ(issue.severity, model::IssueSeverity::Info);
+    EXPECT_GE(issue.occurrence_count, 1);
+}
+
+TEST(AudioQcRulesTest, CleanShortMaterialDoesNotTriggerEventRules) {
+    const auto result = BuildShortEventResult(false, false);
+    videoeye::qc::QcRuleEngine engine;
+    const model::QcReport report = engine.Evaluate(result);
+    EXPECT_FALSE(HasIssue(report, "audio.dropout"));
+    EXPECT_FALSE(HasIssue(report, "audio.click"));
+}
+
+// ---------------------------------------------------------------------------
 // 多音轨（R2）：次轨的问题必须出现在 QC 结论里，并带自己的 stream_index。
 //
 // 以前规则只读 result.audio_qc（主轨兼容字段），构造"主轨正常、次轨 100 个削波

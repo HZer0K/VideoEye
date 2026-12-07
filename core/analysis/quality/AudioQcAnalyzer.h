@@ -109,6 +109,15 @@ private:
         double clip_last = 0.0;
         int64_t clip_count = 0;
         double clip_peak = 0.0;
+        // 短促掉音状态
+        int64_t dropout_samples = 0;
+        double dropout_start = 0.0;
+        bool dropout_has_signal_before = false;
+        // 峰值包络（保持 + 缓慢释放）：正弦过零时瞬时样本接近 0，
+        // 不能拿"上一个样本"判断掉音前有没有信号。
+        double signal_envelope = 0.0;
+        // 采样级脉冲去重（同一处尖峰只记一次）
+        double last_click_seconds = -1.0;
     };
 
     void EnsureReady();
@@ -118,6 +127,12 @@ private:
     void CloseClipEvent(int ch, double seconds);
     void UpdateSilence(const model::LoudnessPoint& point);
     void DecimatePointsIfNeeded();
+    void CloseDropout(int ch, double seconds, double resume_amplitude);
+    void DetectClick(int ch, double seconds);
+    void UpdateDynamicRange(double block_peak, double block_mean_square);
+    void UpdateDualMono(int64_t base, int frames);
+    void FinalizeDynamicRange();
+    void FinalizeMixConfiguration();
     void FinalizeIntegrated();
     void FinalizeLoudnessRange();
     void FinalizeMetadata();
@@ -190,6 +205,22 @@ private:
     double silence_start_ = 0.0;
     double silence_acc_dbfs_ = 0.0;
     int silence_acc_blocks_ = 0;
+
+    // ---- 动态范围（TT DR：3 s 块聚合）----
+    std::vector<double> dr_peak_dbfs_;
+    std::vector<double> dr_rms_dbfs_;
+    double dr_window_peak_ = 0.0;
+    double dr_window_power_sum_ = 0.0;
+    int dr_window_blocks_ = 0;
+
+    // ---- 双单声道（仅 2 声道）----
+    double dual_mono_diff_sq_ = 0.0;
+    double dual_mono_sig_sq_ = 0.0;
+    int64_t dual_mono_blocks_ = 0;
+    int64_t dual_mono_match_blocks_ = 0;
+
+    // 采样级脉冲的延迟：判定第 n 个样本需要看到 n+delay 的样本
+    int click_delay_samples_ = 0;
 
     bool stream_info_set_ = false;
     bool filters_ready_ = false;

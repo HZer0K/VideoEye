@@ -96,6 +96,25 @@ struct AudioQcOptions {
     double silence_threshold_dbfs = -60.0;
     double min_silence_seconds = 0.5;
 
+    // ---- 短促掉音 ----
+    // 逐样本判定：低于 dropout_threshold 持续 [min, max] 秒，且前后都有正常信号。
+    // 长静音规则从 0.5 s 起，5~500 ms 的短洞以前完全看不见（丢帧/拼接最常见）。
+    bool enable_dropout_detection = true;
+    double dropout_threshold = 1e-4; // 线性幅度，约 -80 dBFS
+    double dropout_min_seconds = 0.005;
+    double dropout_max_seconds = 0.5;
+    // 掉音前后必须真的有信号：恢复时的样本电平要达到该值（约 -40 dBFS），
+    // 否则淡出尾巴/极弱段落会被误判成掉音。
+    double dropout_resume_level = 0.01;
+
+    // ---- 采样级脉冲（疑似爆音/咔嗒）----
+    // 孤立尖峰：|x| >= click_absolute_floor，且比前后各 click_window_seconds
+    // 邻域内的最大样本高出 click_neighbor_ratio 倍。
+    bool enable_click_detection = true;
+    double click_absolute_floor = 0.02; // 约 -34 dBFS
+    double click_neighbor_ratio = 6.0;  // 约 15.6 dB
+    double click_window_seconds = 0.002;
+
     // ---- 相关性 ----
     // 低于该值即认为存在反相（EBU 常用 -0.5 作为"明显反相"分界）
     double out_of_phase_threshold = -0.5;
@@ -109,6 +128,8 @@ struct AudioQcOptions {
     int max_loudness_points = 20000;
     int max_clip_events = 500;
     int max_silence_ranges = 500;
+    int max_dropout_events = 500;
+    int max_click_events = 200;
 };
 
 // 音频位流参数分析（D1）

@@ -56,6 +56,16 @@ std::string AudioQcResult::ToString() const {
     s += " LRA=" + Fixed(loudness_range_lu, 2) + "LU";
     s += " | 削波=" + std::to_string(clipping_sample_count) + "样本/" + std::to_string(clipping_event_count) + "段";
     s += " 静音=" + std::to_string(silence_ranges.size()) + "段(" + Fixed(silence_ratio * 100.0, 1) + "%)";
+    if (dr_block_count >= 5) {
+        s += " DR=" + Fixed(dynamic_range_dr, 1) + "dB PLR=" + Fixed(peak_to_loudness_ratio_lu, 1) + "LU";
+    }
+    if (dual_mono_detected)
+        s += " 双单声道";
+    if (dropout_event_count > 0) {
+        s += " 掉音=" + std::to_string(dropout_event_count) + "处(" + Fixed(dropout_total_seconds, 2) + "s)";
+    }
+    if (click_event_count > 0)
+        s += " 脉冲=" + std::to_string(click_event_count) + "处";
     if (correlation_available) {
         s += " 相关性 min=" + Fixed(correlation_min, 3) + " mean=" + Fixed(correlation_mean, 3);
     }

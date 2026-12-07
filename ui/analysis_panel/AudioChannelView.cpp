@@ -131,6 +131,30 @@ void AudioChannelView::RebuildMetadataTable() {
     add_row(tr("一致性问题"),
             meta.inconsistencies.empty() ? tr("无") : QString::fromStdString(meta.inconsistencies.front()));
 
+    // ---- 动态范围 / 混音配置 / 短促异常（仅在有实测结论时出现）----
+    const auto& qc = result.audio_qc;
+    if (qc.dr_block_count >= 5) {
+        add_row(tr("动态范围"), tr("DR %1 dB ｜ 峰值-响度比 %2 LU")
+                                    .arg(qc.dynamic_range_dr, 0, 'f', 1)
+                                    .arg(qc.peak_to_loudness_ratio_lu, 0, 'f', 1));
+    }
+    if (qc.dual_mono_detected) {
+        add_row(tr("混音配置"),
+                tr("双单声道（左右声道几乎相同，匹配块占比 %1%）").arg(qc.dual_mono_ratio * 100.0, 0, 'f', 1));
+    }
+    if (qc.center_silent) {
+        add_row(tr("中置声道"), tr("无信号（其它声道有信号，对白可能不在中置）"));
+    }
+    if (qc.lfe_silent) {
+        add_row(tr("LFE 声道"), tr("无信号"));
+    }
+    if (qc.dropout_event_count > 0 || qc.click_event_count > 0) {
+        add_row(tr("短促异常"), tr("掉音 %1 处（共 %2 s）｜ 采样级脉冲 %3 处")
+                                    .arg(static_cast<qlonglong>(qc.dropout_event_count))
+                                    .arg(qc.dropout_total_seconds, 0, 'f', 2)
+                                    .arg(static_cast<qlonglong>(qc.click_event_count)));
+    }
+
     // ---- 音频位流参数（D1）----
     // 这些行来自**帧头**而不是 PCM，所以即使响度那一段因解码失败没有数据，
     // 这里仍然有结论 —— 审核时"容器说 48k、码流其实是 44.1k"正是靠这几行看出来。

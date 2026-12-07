@@ -66,6 +66,24 @@ struct AudioSilenceRange {
     double rms_dbfs = kSilenceLevelDb; // 段内平均 RMS
 };
 
+// 一段短促掉音：5~500 ms 的近似数字静音，且前后都有正常信号。
+//
+// 与 AudioSilenceRange 的分工：长静音按 400 ms 块判定、最短 0.5 s 起；
+// 这里的掉音更短（丢帧、拼接、编码中断常见），用逐样本电平判定。
+struct AudioDropoutEvent {
+    double start_seconds = 0.0;
+    double end_seconds = 0.0;
+    double duration_seconds = 0.0;
+    int channel = -1; // 掉音发生的声道下标
+};
+
+// 一个采样级脉冲（疑似爆音/咔嗒）：孤立尖峰高出前后邻域 6 倍以上。
+struct AudioClickEvent {
+    double timestamp_seconds = 0.0;
+    double amplitude = 0.0; // 线性幅度（|x|）
+    int channel = -1;
+};
+
 // 元数据一致性检查（声道布局 / 采样率 / 采样格式 / 位深 / 时长）
 struct AudioQcMetadata {
     int sample_rate = 0;
@@ -141,7 +159,33 @@ struct AudioQcResult {
     double silence_ratio = 0.0; // 静音时长 / 总时长
     double longest_silence_seconds = 0.0;
 
+    // ---- 短促异常（与 0.5 s 起的长静音互补）----
+    std::vector<AudioDropoutEvent> dropout_events;
+    int64_t dropout_event_count = 0;
+    double dropout_total_seconds = 0.0;
+    std::vector<AudioClickEvent> click_events;
+    int64_t click_event_count = 0;
+    bool click_detection_enabled = false;
+
     std::vector<AudioChannelStat> channels;
+
+    // ---- 动态范围 ----
+    // TT DR：3 s 块按峰值取前 20%、按 RMS 取前 20%，两者均值之差（dB）。
+    // 需要至少 5 个 3 s 块（15 s 素材）；不足时 dr_block_count 会小于 5，DR 不可用。
+    double dynamic_range_dr = 0.0;
+    int64_t dr_block_count = 0;
+    // 峰值-响度比 PLR = 真峰值 dBTP - 积分响度 LUFS。
+    // 与 DR 互补：DR 看"块间动态"，PLR 看"整轨留了多少余量"，低值意味着重度限幅。
+    double peak_to_loudness_ratio_lu = 0.0;
+
+    // ---- 混音配置 ----
+    // 双单声道：前两声道逐块几乎完全相同（差信号低于信号本身 40 dB 以上）。
+    bool dual_mono_detected = false;
+    double dual_mono_ratio = 0.0; // 满足"几乎完全相同"的块占比
+    bool lfe_silent = false;      // 存在 LFE 但整轨无信号
+    int lfe_channel = -1;
+    bool center_silent = false; // 存在中置但整轨无信号，而其它声道有信号
+    int center_channel = -1;
 
     // ---- 响度 ----
     double integrated_lufs = kSilenceLufs;

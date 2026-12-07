@@ -2,6 +2,7 @@
 #include "core/analysis/detail/AnalysisTextUtil.h"
 
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <cstddef>
 #include <cstdio>
@@ -130,6 +131,16 @@ void AudioQcAnalyzer::Reset(const AudioQcOptions& options) {
     silence_start_ = 0.0;
     silence_acc_dbfs_ = 0.0;
     silence_acc_blocks_ = 0;
+    dr_peak_dbfs_.clear();
+    dr_rms_dbfs_.clear();
+    dr_window_peak_ = 0.0;
+    dr_window_power_sum_ = 0.0;
+    dr_window_blocks_ = 0;
+    dual_mono_diff_sq_ = 0.0;
+    dual_mono_sig_sq_ = 0.0;
+    dual_mono_blocks_ = 0;
+    dual_mono_match_blocks_ = 0;
+    click_delay_samples_ = 0;
     stream_info_set_ = false;
     filters_ready_ = false;
     finished_ = false;
@@ -174,6 +185,9 @@ void AudioQcAnalyzer::SetStreamInfo(int sample_rate, int channels, const std::st
     }
 
     ring_size_ = block_samples_ + interp_margin_ + 1;
+    // 脉冲判定要回看 2×窗口的样本；窗口本身很短（2 ms），环形缓冲远大于它。
+    click_delay_samples_ = std::max(1, static_cast<int>(std::llround(options_.click_window_seconds * sample_rate)));
+    ring_size_ = std::max(ring_size_, click_delay_samples_ * 2 + 2);
     scratch_.assign(static_cast<size_t>(block_samples_ + interp_margin_), 0.0f);
     channels_.assign(static_cast<size_t>(channels), ChannelState{});
     for (auto& ch : channels_) {
@@ -353,6 +367,29 @@ void AudioQcAnalyzer::PushSample(int ch, float sample, double seconds) {
     if (a > running_sample_peak_)
         running_sample_peak_ = a;
 
+    // ---- 短促掉音：逐样本峰值包络 ----
+    // 注意：这里和 400 ms 块静音是两套判据。块静音最短 0.5 s，且会把"安静但非零"
+    // 的段落算进去；掉音只看"近似数字静音"，用来抓丢帧/拼接造成的短洞。
+    // 包络在掉音期间冻结：0.4 s 的洞结束时不该因为衰减而丢掉"前后都有信号"的证据。
+    if (options_.enable_dropout_detection) {
+        if (a < options_.dropout_threshold) {
+            if (state.dropout_samples == 0) {
+                state.dropout_start = seconds;
+                state.dropout_has_signal_before = state.signal_envelope >= options_.dropout_resume_level;
+            }
+            ++state.dropout_samples;
+        } else {
+            if (state.dropout_samples > 0)
+                CloseDropout(ch, seconds, std::max(a, state.signal_envelope));
+            // 释放系数 0.999/样本 ≈ 72 dB/s，足以跨过正弦过零又不把淡出尾巴当信号
+            state.signal_envelope = std::max(a, state.signal_envelope * 0.999);
+        }
+    }
+
+    // ---- 采样级脉冲（疑似爆音/咔嗒）----
+    if (options_.enable_click_detection)
+        DetectClick(ch, seconds);
+
     if (a < options_.clip_threshold)
         return;
 
@@ -391,6 +428,127 @@ void AudioQcAnalyzer::CloseClipEvent(int ch, double seconds) {
     }
     state.clip_open = false;
     state.clip_count = 0;
+}
+
+// 短促掉音收尾：只有"前后都有正常信号"的短洞才算掉音。
+// 结尾处仍未恢复的掉音不记 —— 那是尾静音，不是掉音。
+void AudioQcAnalyzer::CloseDropout(int ch, double seconds, double resume_amplitude) {
+    ChannelState& state = channels_[static_cast<size_t>(ch)];
+    const int64_t quiet_samples = state.dropout_samples;
+    const double start = state.dropout_start;
+    const bool signal_before = state.dropout_has_signal_before;
+    state.dropout_samples = 0;
+    state.dropout_has_signal_before = false;
+
+    if (!signal_before || sample_rate_ <= 0)
+        return;
+    if (resume_amplitude < options_.dropout_resume_level)
+        return;
+    const double duration = seconds - start;
+    if (duration < options_.dropout_min_seconds || duration > options_.dropout_max_seconds)
+        return;
+    if (quiet_samples < static_cast<int64_t>(options_.dropout_min_seconds * sample_rate_))
+        return;
+
+    ++result_.dropout_event_count;
+    result_.dropout_total_seconds += duration;
+    if (static_cast<int>(result_.dropout_events.size()) >= options_.max_dropout_events)
+        return;
+    model::AudioDropoutEvent event;
+    event.start_seconds = start;
+    event.end_seconds = seconds;
+    event.duration_seconds = duration;
+    event.channel = ch;
+    result_.dropout_events.push_back(event);
+}
+
+// 采样级脉冲：第 n 个样本要等到 n+delay 才能判定（需要看"后面"是否也安静）。
+// 判据刻意保守 —— 孤立（比紧邻样本高 2 倍）且比前后 2 ms 邻域最大值高 6 倍以上，
+// 真实瞬态（鼓点/拍手）会持续数毫秒，不会被命中。
+void AudioQcAnalyzer::DetectClick(int ch, double seconds) {
+    const int delay = click_delay_samples_;
+    if (delay <= 0 || sample_index_ < static_cast<int64_t>(2 * delay) || sample_rate_ <= 0)
+        return;
+    const int ring = ring_size_;
+    const int center = static_cast<int>((ring_write_ - delay + ring) % ring);
+    const auto& buf = channels_[static_cast<size_t>(ch)].raw_ring;
+    const double amplitude = std::abs(static_cast<double>(buf[static_cast<size_t>(center)]));
+    if (amplitude < options_.click_absolute_floor)
+        return;
+    const double prev = std::abs(static_cast<double>(buf[static_cast<size_t>((center - 1 + ring) % ring)]));
+    const double next = std::abs(static_cast<double>(buf[static_cast<size_t>((center + 1) % ring)]));
+    if (amplitude < 2.0 * prev || amplitude < 2.0 * next)
+        return;
+
+    double neighbor = 0.0;
+    for (int k = 1; k <= delay; ++k) {
+        neighbor =
+            std::max(neighbor, std::abs(static_cast<double>(buf[static_cast<size_t>((center - k + ring) % ring)])));
+        neighbor = std::max(neighbor, std::abs(static_cast<double>(buf[static_cast<size_t>((center + k) % ring)])));
+    }
+    if (amplitude < options_.click_neighbor_ratio * neighbor)
+        return;
+
+    ChannelState& state = channels_[static_cast<size_t>(ch)];
+    const double timestamp = seconds - static_cast<double>(delay) / static_cast<double>(sample_rate_);
+    // 同一个脉冲可能连续两三个样本都满足"孤立尖峰"，2 ms 内只记一次。
+    if (state.last_click_seconds >= 0.0 && timestamp - state.last_click_seconds < 0.002)
+        return;
+    state.last_click_seconds = timestamp;
+
+    ++result_.click_event_count;
+    if (static_cast<int>(result_.click_events.size()) >= options_.max_click_events)
+        return;
+    model::AudioClickEvent event;
+    event.timestamp_seconds = timestamp;
+    event.amplitude = amplitude;
+    event.channel = ch;
+    result_.click_events.push_back(event);
+}
+
+// 3 s 块聚合（30 个 100 ms 跳步块）。TT DR 的口径是"前 20% 峰值块均值 - 前 20% RMS 块均值"，
+// 因此这里只保留每个 3 s 块的峰值与平均功率，不保留逐样本数据。
+void AudioQcAnalyzer::UpdateDynamicRange(double block_peak, double block_mean_square) {
+    if (block_peak <= 0.0 || block_mean_square <= 0.0)
+        return; // 静音块不参与 DR（否则全静音素材会得到无穷大的动态范围）
+    dr_window_peak_ = std::max(dr_window_peak_, block_peak);
+    dr_window_power_sum_ += block_mean_square;
+    const int window_blocks = std::max(1, static_cast<int>(std::llround(kShortTermSeconds / kHopSeconds)));
+    if (++dr_window_blocks_ < window_blocks)
+        return;
+    dr_peak_dbfs_.push_back(model::AmplitudeToDb(dr_window_peak_));
+    dr_rms_dbfs_.push_back(model::PowerToDb(dr_window_power_sum_ / static_cast<double>(window_blocks)));
+    dr_window_peak_ = 0.0;
+    dr_window_power_sum_ = 0.0;
+    dr_window_blocks_ = 0;
+}
+
+// 双单声道：逐块比较前两声道。差信号功率比信号功率低 40 dB 以上即认为 L≈R。
+void AudioQcAnalyzer::UpdateDualMono(int64_t base, int frames) {
+    const auto& a_buf = channels_[0].raw_ring;
+    const auto& b_buf = channels_[1].raw_ring;
+    const int ring = ring_size_;
+    int idx = static_cast<int>(base % ring);
+    if (idx < 0)
+        idx += ring;
+    double diff_sq = 0.0;
+    double sig_sq = 0.0;
+    for (int k = 0; k < frames; ++k) {
+        const double a = static_cast<double>(a_buf[static_cast<size_t>(idx)]);
+        const double b = static_cast<double>(b_buf[static_cast<size_t>(idx)]);
+        const double diff = a - b;
+        diff_sq += diff * diff;
+        sig_sq += a * a + b * b;
+        if (++idx == ring)
+            idx = 0;
+    }
+    if (sig_sq <= 1e-12)
+        return; // 静音块不参与（否则数字静音会被判成双单声道）
+    dual_mono_diff_sq_ += diff_sq;
+    dual_mono_sig_sq_ += sig_sq;
+    ++dual_mono_blocks_;
+    if (diff_sq <= 1e-4 * sig_sq)
+        ++dual_mono_match_blocks_;
 }
 
 // ---------------------------------------------------------------- 块处理
@@ -445,6 +603,11 @@ void AudioQcAnalyzer::ProcessBlock(double end_seconds) {
         total_sum_sq += sum_sq;
     }
     const double rms_ms = total_sum_sq / static_cast<double>(n * std::max(1, channel_count_));
+
+    // ---- 2.5) 动态范围（3 s 块）与双单声道 ----
+    UpdateDynamicRange(block_peak, rms_ms);
+    if (channel_count_ == 2)
+        UpdateDualMono(base, n);
 
     // ---- 3) 真峰值（4× 过采样，仅"可能刷新记录"的块才做）----
     double block_true_peak = block_peak;
@@ -779,6 +942,7 @@ const model::AudioQcResult& AudioQcAnalyzer::Finish() {
     result_.momentary_max_lufs = momentary_max_;
     result_.short_term_max_lufs = short_term_max_;
     result_.short_term_min_lufs = (short_term_min_ > 50.0) ? short_term_max_ : short_term_min_;
+    result_.click_detection_enabled = options_.enable_click_detection;
     if (result_.metadata.stream_duration_seconds <= 0.0) {
         result_.metadata.stream_duration_seconds = result_.duration_seconds;
     }
@@ -787,6 +951,7 @@ const model::AudioQcResult& AudioQcAnalyzer::Finish() {
     result_.block_count = static_cast<int64_t>(block_powers_.size());
     FinalizeIntegrated();
     FinalizeLoudnessRange();
+    FinalizeDynamicRange();
 
     // ---- 相关性 ----
     if (correlation_blocks_ > 0) {
@@ -809,6 +974,7 @@ const model::AudioQcResult& AudioQcAnalyzer::Finish() {
         result_.silence_ratio = std::min(1.0, silence_seconds / result_.duration_seconds);
     }
 
+    FinalizeMixConfiguration();
     FinalizeMetadata();
 
     if (!any_signal) {
@@ -949,6 +1115,85 @@ void AudioQcAnalyzer::FinalizeLoudnessRange() {
     result_.loudness_range_low_lufs = percentile(values, 0.10);
     result_.loudness_range_high_lufs = percentile(values, 0.95);
     result_.loudness_range_lu = result_.loudness_range_high_lufs - result_.loudness_range_low_lufs;
+}
+
+void AudioQcAnalyzer::FinalizeDynamicRange() {
+    result_.dr_block_count = static_cast<int64_t>(dr_peak_dbfs_.size());
+
+    // TT DR 口径：3 s 块按峰值排序取前 20%，按 RMS 排序取前 20%，两个均值的差。
+    // 少于 5 个块（15 s）时统计意义不足，宁可标"不可用"也不给一个凭 1~2 块算的数。
+    if (dr_peak_dbfs_.size() >= 5) {
+        std::vector<double> peaks = dr_peak_dbfs_;
+        std::vector<double> rms = dr_rms_dbfs_;
+        const auto desc = [](double a, double b) { return a > b; };
+        std::sort(peaks.begin(), peaks.end(), desc);
+        std::sort(rms.begin(), rms.end(), desc);
+        const size_t top = std::max<size_t>(1, peaks.size() / 5);
+        double peak_sum = 0.0;
+        double rms_sum = 0.0;
+        for (size_t i = 0; i < top; ++i) {
+            peak_sum += peaks[i];
+            rms_sum += rms[i];
+        }
+        result_.dynamic_range_dr =
+            std::max(0.0, peak_sum / static_cast<double>(top) - rms_sum / static_cast<double>(top));
+    } else if (result_.dr_block_count > 0) {
+        AddNote("DR 需要至少 15 秒音频（5 个 3 秒块），当前只有 " + std::to_string(result_.dr_block_count) +
+                " 个块，DR 不可用。");
+    }
+
+    // PLR = 真峰值 - 积分响度；没有有效响度时保持 0（UI/规则按不可用处理）。
+    if (result_.integrated_lufs > model::kSilenceLufs + 1.0) {
+        result_.peak_to_loudness_ratio_lu = result_.true_peak_dbtp - result_.integrated_lufs;
+    }
+}
+
+// 混音配置：双单声道 / 中置无信号 / LFE 无信号。
+// 这三项都只描述"实测形态"，不代替用户判断是否合理（纯音乐 5.1 本来就可以不用中置）。
+void AudioQcAnalyzer::FinalizeMixConfiguration() {
+    if (dual_mono_blocks_ > 0 && dual_mono_sig_sq_ > 0.0) {
+        result_.dual_mono_detected = dual_mono_diff_sq_ <= 1e-4 * dual_mono_sig_sq_;
+        result_.dual_mono_ratio = static_cast<double>(dual_mono_match_blocks_) / static_cast<double>(dual_mono_blocks_);
+    }
+
+    int lfe_index = -1;
+    int center_index = -1;
+    for (const auto& stat : result_.channels) {
+        if (stat.role == model::AudioChannelRole::LowFrequency) {
+            lfe_index = stat.index;
+            continue;
+        }
+        std::string name = stat.name;
+        std::transform(name.begin(), name.end(), name.begin(),
+                       [](unsigned char c) { return static_cast<char>(std::toupper(c)); });
+        if (name == "FC" || name == "C" || name == "M")
+            center_index = stat.index;
+    }
+
+    // 整轨数字静音不判"中置/LFE 无信号"：那是文件本身没声音，不是混音配置问题。
+    const double threshold = options_.silence_threshold_dbfs;
+    bool other_active = false;
+    for (const auto& stat : result_.channels) {
+        if (stat.index == lfe_index || stat.index == center_index)
+            continue;
+        if (stat.rms_dbfs > threshold) {
+            other_active = true;
+            break;
+        }
+    }
+    if (!other_active)
+        return;
+
+    if (lfe_index >= 0 && lfe_index < static_cast<int>(result_.channels.size()) &&
+        result_.channels[static_cast<size_t>(lfe_index)].rms_dbfs <= threshold) {
+        result_.lfe_silent = true;
+        result_.lfe_channel = lfe_index;
+    }
+    if (center_index >= 0 && center_index < static_cast<int>(result_.channels.size()) &&
+        result_.channels[static_cast<size_t>(center_index)].rms_dbfs <= threshold) {
+        result_.center_silent = true;
+        result_.center_channel = center_index;
+    }
 }
 
 void AudioQcAnalyzer::FinalizeMetadata() {

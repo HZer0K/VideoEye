@@ -25,6 +25,13 @@ const char* const kAudioQcRuleIds[] = {
     "audio.phase_correlation",
     "audio.metadata.layout",
     "audio.metadata.duration_mismatch",
+    // 动态范围 / 混音配置 / 短促异常
+    "audio.dynamic_range.low",
+    "audio.dual_mono",
+    "audio.channel.center_silent",
+    "audio.channel.lfe_silent",
+    "audio.dropout",
+    "audio.click",
     // 覆盖完整性：不解码成功的部分不进统计，必须让用户看见"这条结论只覆盖多少时长"
     "audio.qc.incomplete",
 };

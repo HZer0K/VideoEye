@@ -10,6 +10,7 @@
 #include <QTextStream>
 #include <QVBoxLayout>
 
+#include <cmath>
 #include <utility>
 
 #include "ui/analysis_panel/AnalysisPageSupport.h"
@@ -74,7 +75,8 @@ void AudioQcPage::SetupUi() {
 
         // 页头唯一的「导出」入口
         rl->addWidget(MakeExportMenuButton(
-            row, {{tr("响度与真峰值 CSV…"), [this]() { OnExportCsv(); }, tr("导出响度、真峰值与事件明细")}}));
+            row, {{tr("响度与真峰值 CSV…"), [this]() { OnExportCsv(); }, tr("导出响度、真峰值与事件明细")},
+                  {tr("短促异常 CSV…"), [this]() { OnExportShortEventsCsv(); }, tr("导出短促掉音与采样级脉冲明细")}}));
         layout->addWidget(row);
     }
 
@@ -283,6 +285,23 @@ void AudioQcPage::UpdateSummary() {
                 .arg(qc.silence_ranges.size())
                 .arg(qc.silence_ratio * 100.0, 0, 'f', 1)
                 .arg(qc.longest_silence_seconds, 0, 'f', 2);
+    // 动态范围 / 混音配置 / 短促异常：与下面的事件表同口径
+    {
+        const QString dr = (qc.dr_block_count >= 5) ? QString::number(qc.dynamic_range_dr, 'f', 1) : tr("不可用");
+        const QString plr = (qc.integrated_lufs > model::kSilenceLufs + 1.0)
+                                ? QString::number(qc.peak_to_loudness_ratio_lu, 'f', 1)
+                                : tr("不可用");
+        text += tr("<br>DR %1 dB ｜ 峰值-响度比 %2 LU ｜ 双单声道 %3 ｜ 中置 %4 ｜ LFE %5")
+                    .arg(dr)
+                    .arg(plr)
+                    .arg(qc.dual_mono_detected ? tr("是") : tr("否"))
+                    .arg(qc.center_silent ? tr("无信号") : tr("正常"))
+                    .arg(qc.lfe_silent ? tr("无信号") : tr("正常"));
+        text += tr("<br>短促掉音 %1 处（共 %2 s）｜ 采样级脉冲 %3 处")
+                    .arg(static_cast<qlonglong>(qc.dropout_event_count))
+                    .arg(qc.dropout_total_seconds, 0, 'f', 2)
+                    .arg(static_cast<qlonglong>(qc.click_event_count));
+    }
     if (qc.correlation_available) {
         text +=
             tr(" ｜ 相关性 min %1 / mean %2").arg(qc.correlation_min, 0, 'f', 3).arg(qc.correlation_mean, 0, 'f', 3);
@@ -319,6 +338,32 @@ void AudioQcPage::OnExportCsv() {
         static_cast<int>(result_->audio_qc.loudness_points.size()));
 }
 
+void AudioQcPage::OnExportShortEventsCsv() {
+    if (!has_result_ || !result_->audio_qc.analyzed) {
+        QMessageBox::information(this, tr("提示"), tr("请先完成一次音频 QC 分析。"));
+        return;
+    }
+    const auto& qc = result_->audio_qc;
+    const int rows = static_cast<int>(qc.dropout_events.size() + qc.click_events.size());
+    ExportCsvStream(
+        this, tr("导出短促异常 CSV"), source_path_ + QStringLiteral("_audioqc_events.csv"),
+        [this](QTextStream& out) {
+            const auto& qc = result_->audio_qc;
+            out << "type,start_s,end_s,duration_s,channel,amplitude_dbfs\n";
+            for (const auto& e : qc.dropout_events) {
+                out << "dropout," << QString::number(e.start_seconds, 'f', 3) << ','
+                    << QString::number(e.end_seconds, 'f', 3) << ',' << QString::number(e.duration_seconds, 'f', 3)
+                    << ',' << e.channel << ",\n";
+            }
+            for (const auto& e : qc.click_events) {
+                const double dbfs = e.amplitude > 0.0 ? 20.0 * std::log10(e.amplitude) : model::kSilenceLevelDb;
+                out << "click," << QString::number(e.timestamp_seconds, 'f', 3) << ",,," << e.channel << ','
+                    << QString::number(dbfs, 'f', 2) << '\n';
+            }
+        },
+        rows);
+}
+
 void AudioQcPage::SetResult(std::shared_ptr<const model::AnalysisResult> result, const model::QcReport& qc_report) {
     result_ = std::move(result);
     qc_report_ = qc_report;
@@ -351,7 +396,7 @@ void AudioQcPage::FillScanOptions(videoeye::AnalysisOptions& options) {
 }
 
 int AudioQcPage::IssueCount() const {
-    return event_view_ ? event_view_->ClipRows() + event_view_->SilenceRows() : 0;
+    return event_view_ ? event_view_->ClipRows() + event_view_->SilenceRows() + event_view_->ShortEventRows() : 0;
 }
 
 void AudioQcPage::SetScanActive(bool active) {

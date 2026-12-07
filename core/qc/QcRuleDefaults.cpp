@@ -1141,6 +1141,44 @@ std::vector<QcRule> DefaultQcRules() {
         QcRuleOp::NonZero, 0.0, "", "音频流时长与容器/视频时长相差明显，可能导致结尾音画不同步。",
         "检查是否丢帧/尾帧被截断，重新封装或补齐音频尾部。");
 
+    // ---- 动态范围 / 混音配置 / 短促异常（AudioQcAnalyzer 的解码后实测）----
+    add("audio.dynamic_range.low", "动态范围过小（疑似过度压缩）", IssueCategory::Audio, IssueSeverity::Info,
+        QcRuleOp::MinBelow, 6.0, "dB",
+        "TT DR 值低于 6 dB：峰值与平均电平几乎贴在一起，通常意味着重度限幅/压缩（响度战争），"
+        "瞬态与动态细节被压平。DR 需要至少 15 秒音频才能计算；电子乐/短视频本身 DR 偏低属常见形态，"
+        "所以默认只提示不扣分。",
+        "需要保留动态时回到母版降低限幅强度；已经压平的素材无法通过后期恢复。");
+
+    add("audio.dual_mono", "双单声道（假立体声）", IssueCategory::Audio, IssueSeverity::Info, QcRuleOp::NonZero, 0.0,
+        "",
+        "左右声道逐块几乎完全相同（差信号比信号本身低 40 dB 以上），实际是单声道复制成两条。"
+        "听感没有立体声像，部分平台还会按立体声分配码率造成浪费。",
+        "确认源素材是否本来只有单声道；需要立体声效果应重新混音，而不是复制声道。");
+
+    add("audio.channel.center_silent", "中置声道无信号", IssueCategory::Audio, IssueSeverity::Info, QcRuleOp::NonZero,
+        0.0, "",
+        "多声道素材有中置声道但整轨没有信号，而对白/主唱通常应落在中置；可能是混音配置错误，"
+        "也可能是上混时没有写中置。纯音乐素材本来就可能不用中置，所以只提示不扣分。",
+        "检查混音工程的中置输出，确认是否误把对白放到了左右声道。");
+
+    add("audio.channel.lfe_silent", "LFE 声道无信号", IssueCategory::Audio, IssueSeverity::Info, QcRuleOp::NonZero, 0.0,
+        "",
+        "声道布局包含 LFE，但整轨没有低频效果信号。合法素材可能本来就没有低频效果，"
+        "但标注了 5.1 却完全没有 LFE 内容，常见于错误的上混或声道映射。",
+        "确认源素材是否真有多声道内容；必要时改标为 5.0 或重新混音。");
+
+    add("audio.dropout", "存在短促掉音", IssueCategory::Audio, IssueSeverity::Warning, QcRuleOp::NonZero, 0.0, "处",
+        "检测到 5~500 ms 的短促掉音（近似数字静音，且前后都有正常信号）。这类短洞不会被"
+        "「过长静音」规则覆盖，常见于丢帧、拼接、编码中断或音频修复不完整。",
+        "按报告给出的时间点回听，确认是源素材问题还是转码/拼接造成；必要时重新导出该段。");
+
+    add("audio.click", "存在采样级脉冲（疑似爆音）", IssueCategory::Audio, IssueSeverity::Info, QcRuleOp::NonZero, 0.0,
+        "处",
+        "检测到孤立的采样级尖峰：单个样本比前后 2 ms 邻域高出 6 倍以上（≥15.6 dB），"
+        "听感上是「咔哒/爆音」。真实瞬态（鼓点、拍手）会持续数毫秒，不会被这条规则命中；"
+        "极端电子音效仍可能误报，因此只提示不扣分。",
+        "回听定位；若是编码/拼接造成，重新导出该段；源素材爆音只能用 declick 类工具修补。");
+
     // ---- 音频位流参数（core/analysis/quality/AudioBitstreamAnalyzer.h，只读帧头）----
     // 这一组与上面的 audio.* 不共用数据源：上面要解码 PCM，这里只读 ADTS/LATM/
     // AC-3/E-AC-3/Opus 的头。所以解码器打不开时这组仍然有结论。

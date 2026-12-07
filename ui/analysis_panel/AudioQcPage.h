@@ -99,6 +99,7 @@ private:
     void OnOptionChanged();
     void UpdateSummary();
     void OnExportCsv();
+    void OnExportShortEventsCsv();
 
     QString source_path_;
     bool has_result_ = false;

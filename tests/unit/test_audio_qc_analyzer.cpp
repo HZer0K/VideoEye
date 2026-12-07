@@ -424,6 +424,109 @@ TEST(AudioQcAnalyzerTest, InterleavedInputMatchesPlanar) {
     EXPECT_NEAR(interleaved_result.rms_dbfs, planar_result.rms_dbfs, 0.01);
 }
 
+// ---------------------------------------------------------------- 动态范围 / 混音 / 短促异常
+
+TEST(AudioQcAnalyzerTest, DualMonoAndIndependentStereoAreDistinguished) {
+    // L = R：双单声道
+    PlanarAudio dual(2, kSampleRate * 4);
+    FillSine(dual, 1000.0, 0.1, kSampleRate);
+    const AudioQcResult dual_result = Analyze(dual, kSampleRate);
+    EXPECT_TRUE(dual_result.dual_mono_detected);
+    EXPECT_GT(dual_result.dual_mono_ratio, 0.9);
+
+    // 右声道相位偏移 90°：内容不同，不能判成双单声道
+    PlanarAudio stereo(2, kSampleRate * 4);
+    FillSine(stereo, 1000.0, 0.1, kSampleRate);
+    auto& right = stereo.planes[1];
+    for (size_t i = 0; i < right.size(); ++i) {
+        const double t = static_cast<double>(i) / kSampleRate;
+        right[i] = static_cast<float>(0.1 * std::cos(2.0 * kPi * 1000.0 * t));
+    }
+    const AudioQcResult stereo_result = Analyze(stereo, kSampleRate);
+    EXPECT_FALSE(stereo_result.dual_mono_detected);
+}
+
+TEST(AudioQcAnalyzerTest, SilentCenterAndLfeAreReported) {
+    PlanarAudio audio(6, kSampleRate * 3);
+    FillSine(audio, 1000.0, 0.1, kSampleRate);
+    for (int ch : {2, 3}) { // C / LFE 置零，其余声道有信号
+        for (auto& v : audio.planes[static_cast<size_t>(ch)])
+            v = 0.0f;
+    }
+    const std::vector<AudioChannelInfo> info = {
+        AudioChannelInfo("FL", AudioChannelRole::Front),    AudioChannelInfo("FR", AudioChannelRole::Front),
+        AudioChannelInfo("C", AudioChannelRole::Front),     AudioChannelInfo("LFE", AudioChannelRole::LowFrequency),
+        AudioChannelInfo("Ls", AudioChannelRole::Surround), AudioChannelInfo("Rs", AudioChannelRole::Surround)};
+    const AudioQcResult result = Analyze(audio, kSampleRate, info);
+
+    EXPECT_TRUE(result.center_silent);
+    EXPECT_EQ(result.center_channel, 2);
+    EXPECT_TRUE(result.lfe_silent);
+    EXPECT_EQ(result.lfe_channel, 3);
+}
+
+TEST(AudioQcAnalyzerTest, ShortDropoutIsDetected) {
+    PlanarAudio audio(1, kSampleRate * 3);
+    FillSine(audio, 440.0, 0.1, kSampleRate);
+    // 1.000~1.037 s 置零：约 37 ms 的短洞（长静音规则 0.5 s 起，抓不到）
+    auto& plane = audio.planes[0];
+    for (int i = kSampleRate; i < kSampleRate + static_cast<int>(0.037 * kSampleRate); ++i)
+        plane[static_cast<size_t>(i)] = 0.0f;
+
+    const AudioQcResult result = Analyze(audio, kSampleRate);
+    ASSERT_EQ(result.dropout_event_count, 1);
+    ASSERT_EQ(result.dropout_events.size(), 1u);
+    EXPECT_NEAR(result.dropout_events[0].start_seconds, 1.0, 0.01);
+    EXPECT_NEAR(result.dropout_events[0].duration_seconds, 0.037, 0.005);
+    EXPECT_NEAR(result.dropout_total_seconds, 0.037, 0.005);
+}
+
+TEST(AudioQcAnalyzerTest, CleanSineHasNoDropoutOrClick) {
+    PlanarAudio audio(1, kSampleRate * 3);
+    FillSine(audio, 440.0, 0.1, kSampleRate);
+    const AudioQcResult result = Analyze(audio, kSampleRate);
+    EXPECT_EQ(result.dropout_event_count, 0);
+    EXPECT_EQ(result.click_event_count, 0);
+}
+
+TEST(AudioQcAnalyzerTest, SingleSampleClickIsDetected) {
+    PlanarAudio audio(1, kSampleRate * 3);
+    FillSine(audio, 440.0, 0.1, kSampleRate);
+    audio.planes[0][static_cast<size_t>(kSampleRate * 3 / 2)] = 0.8f; // 孤立尖峰
+
+    const AudioQcResult result = Analyze(audio, kSampleRate);
+    ASSERT_EQ(result.click_event_count, 1);
+    ASSERT_EQ(result.click_events.size(), 1u);
+    EXPECT_NEAR(result.click_events[0].timestamp_seconds, 1.5, 0.01);
+    EXPECT_NEAR(result.click_events[0].amplitude, 0.8, 0.01);
+}
+
+TEST(AudioQcAnalyzerTest, DynamicRangeAndPlrAreComputed) {
+    PlanarAudio audio(1, kSampleRate * 20);
+    FillSine(audio, 1000.0, 1.0, kSampleRate);
+
+    const AudioQcResult result = Analyze(audio, kSampleRate);
+    EXPECT_GE(result.dr_block_count, 5);
+    // 满刻度正弦：峰值 0 dBFS、RMS -3 dBFS -> DR 约 3 dB，PLR 约 3 LU
+    EXPECT_NEAR(result.dynamic_range_dr, 3.0, 0.5);
+    EXPECT_NEAR(result.peak_to_loudness_ratio_lu, 3.0, 0.6);
+}
+
+TEST(AudioQcAnalyzerTest, ShortMaterialExplainsUnavailableDr) {
+    PlanarAudio audio(1, kSampleRate * 5);
+    FillSine(audio, 1000.0, 0.1, kSampleRate);
+    const AudioQcResult result = Analyze(audio, kSampleRate);
+
+    EXPECT_LT(result.dr_block_count, 5);
+    EXPECT_DOUBLE_EQ(result.dynamic_range_dr, 0.0);
+    bool explained = false;
+    for (const auto& note : result.notes) {
+        if (note.find("DR 需要至少 15 秒") != std::string::npos)
+            explained = true;
+    }
+    EXPECT_TRUE(explained);
+}
+
 // ---------------------------------------------------------------- 长素材基线
 //
 // 目的不是测"跑得多快"，而是钉住两件事：
