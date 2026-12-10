@@ -1,6 +1,7 @@
 #include "core/analysis/orchestration/MediaInfoAnalyzer.h"
 #include "core/analysis/detail/AnalysisTextUtil.h"      // Fixed / StrCat
 #include "core/analysis/orchestration/FormatDetector.h" // 清单入口识别（扩展名 + 内容嗅探）
+#include "core/domain/model/CodecDisplayName.h"         // FLV1 → Sorenson Spark 等显示名
 #include "core/domain/model/ImageDemuxer.h"             // 静图判定（不写占位帧率）
 #include "core/ffmpeg_io/AvOptions.h"                   // 共享 FFmpeg 输入选项构造
 #include "core/ffmpeg_io/FfmpegInterrupt.h"             // 共享 FFmpeg 中断回调
@@ -91,6 +92,10 @@ std::string FormatFileSize(int64_t bytes) {
 }
 
 std::string CodecName(const AVCodecParameters* par) {
+    // 少数编码的 FFmpeg 短名会误导（FLV1 → "flv1" 看起来像容器名），优先用显示名。
+    const std::string preferred = model::PreferredCodecName(static_cast<int>(par->codec_id));
+    if (!preferred.empty())
+        return preferred;
     const AVCodecDescriptor* desc = avcodec_descriptor_get(par->codec_id);
     if (desc && desc->name)
         return desc->name;

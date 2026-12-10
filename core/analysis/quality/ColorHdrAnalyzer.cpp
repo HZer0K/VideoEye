@@ -1,5 +1,7 @@
 #include "core/analysis/quality/ColorHdrAnalyzer.h"
 
+#include "core/domain/model/CodecDisplayName.h"
+
 #include <algorithm>
 
 extern "C" {
@@ -96,8 +98,12 @@ void ColorHdrAnalyzer::UpdateFromStream(const AVStream* stream) {
     result_.hdr.stream_index = stream->index;
 
     if (first) {
-        if (const char* codec = avcodec_get_name(par->codec_id))
+        const std::string preferred_codec = model::PreferredCodecName(static_cast<int>(par->codec_id));
+        if (!preferred_codec.empty()) {
+            color.codec_name = preferred_codec;
+        } else if (const char* codec = avcodec_get_name(par->codec_id)) {
             color.codec_name = codec;
+        }
         if (const char* profile = avcodec_profile_name(par->codec_id, par->profile)) {
             color.profile_name = profile;
         }

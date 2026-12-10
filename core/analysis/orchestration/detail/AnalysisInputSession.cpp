@@ -26,6 +26,7 @@ extern "C" {
 #include "core/analysis/detail/AnalysisStreamSelection.h"
 #include "core/analysis/orchestration/AnalysisTerminalState.h"
 #include "core/domain/io/Utf8Path.h"
+#include "core/domain/model/CodecDisplayName.h"
 #include "core/media/probe/FileProbe.h"
 #include "infrastructure/logging/Logger.h"
 #include "infrastructure/logging/ScopedTimer.h"
@@ -321,8 +322,15 @@ model::StreamDigest MakeStreamDigest(const AVStream* st, unsigned index, double 
     digest.media_type = static_cast<int>(st->codecpar->codec_type);
     digest.attached_picture = (st->disposition & AV_DISPOSITION_ATTACHED_PIC) != 0;
     const AVCodecID codec_id = st->codecpar->codec_id;
-    const char* codec_name = avcodec_get_name(codec_id);
-    digest.codec_name = codec_name ? codec_name : "";
+    // 报告/界面里的编码名要能读懂：FLV1 的 FFmpeg 短名 "flv1" 看起来像容器名，
+    // 统一成 Sorenson Spark（其余编码沿用 FFmpeg 短名）。
+    const std::string preferred_codec = model::PreferredCodecName(static_cast<int>(codec_id));
+    if (!preferred_codec.empty()) {
+        digest.codec_name = preferred_codec;
+    } else {
+        const char* codec_name = avcodec_get_name(codec_id);
+        digest.codec_name = codec_name ? codec_name : "";
+    }
     const char* profile = avcodec_profile_name(codec_id, st->codecpar->profile);
     digest.profile_name = profile ? profile : "";
     digest.width = st->codecpar->width;

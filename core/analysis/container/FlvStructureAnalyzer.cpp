@@ -17,7 +17,9 @@ std::string flvVideoCodec(int id) {
     case 1:
         return "JPEG";
     case 2:
-        return "Sorenson H.263";
+        // FLV CodecID 2：Sorenson Spark（FLV 承载体里的 H.263 变体）。
+        // 不要写成 "FLV"——它只是封装格式；MediaInfo 的口径也是 Sorenson Spark。
+        return "Sorenson Spark";
     case 3:
         return "Screen Video";
     case 4:

@@ -17,6 +17,7 @@
 #include "core/analysis/streaming/HlsManifestAnalyzer.h"
 #include "core/analysis/streaming/SegmentQcAnalyzer.h"
 #include "core/domain/io/MediaInputPreflight.h"
+#include "core/domain/model/CodecDisplayName.h"
 #include "core/ffmpeg_io/FfmpegInterrupt.h" // 共享 FFmpeg 中断回调
 #include "infrastructure/concurrency/Cancellation.h"
 #include "infrastructure/logging/Logger.h"
@@ -848,12 +849,16 @@ bool ContainerStructureAnalyzer::AnalyzeWithFFmpeg(const std::string& file_path,
         stream_elem.depth = 1;
 
         const char* codec_name = avcodec_get_name(st->codecpar->codec_id);
-        stream_elem.value = StrCat("codec=%1", codec_name ? codec_name : "?");
+        // FLV1 的 FFmpeg 短名 "flv1" 看起来像容器名，结构页统一显示 Sorenson Spark。
+        const std::string preferred_codec = model::PreferredCodecName(static_cast<int>(st->codecpar->codec_id));
+        const std::string display_codec =
+            !preferred_codec.empty() ? preferred_codec : (codec_name ? std::string(codec_name) : std::string("?"));
+        stream_elem.value = StrCat("codec=%1", display_codec);
 
         model::ContainerStreamInfo si;
         si.index = i;
         si.type = codec_type_name ? codec_type_name : "unknown";
-        si.codec = codec_name ? codec_name : "?";
+        si.codec = display_codec;
         if (st->codecpar->codec_type == AVMEDIA_TYPE_VIDEO) {
             si.details = StrCat("%1x%2", st->codecpar->width, st->codecpar->height);
         } else if (st->codecpar->codec_type == AVMEDIA_TYPE_AUDIO) {

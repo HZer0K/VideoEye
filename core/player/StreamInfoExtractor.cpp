@@ -1,4 +1,5 @@
 #include "core/player/StreamInfoExtractor.h"
+#include "core/domain/model/CodecDisplayName.h"
 #include "core/domain/model/ImageDemuxer.h"
 #include <QFileInfo>
 
@@ -511,10 +512,15 @@ StreamInfoExtractor::ExtractResult StreamInfoExtractor::Extract(AVFormatContext*
 
         info.video.id = std::to_string(video_stream_index + 1);
         const AVCodecDescriptor* vdesc = avcodec_descriptor_get(vp->codec_id);
+        // FLV1 等少数编码的 FFmpeg 短名会误导（"flv1" 看起来像容器名），优先用显示名。
+        const std::string preferred_codec = model::PreferredCodecName(static_cast<int>(vp->codec_id));
         if (vdesc) {
-            info.video.format = vdesc->name ? std::string(vdesc->name) : "";
+            info.video.format =
+                !preferred_codec.empty() ? preferred_codec : (vdesc->name ? std::string(vdesc->name) : std::string());
             info.video.format_info = vdesc->long_name ? std::string(vdesc->long_name) : "";
             info.video.codec_id_info = info.video.format_info;
+        } else if (!preferred_codec.empty()) {
+            info.video.format = preferred_codec;
         } else {
             const char* name = avcodec_get_name(vp->codec_id);
             info.video.format = name ? std::string(name) : "";
