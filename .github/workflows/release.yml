@@ -164,7 +164,17 @@ jobs:
           $makensis = Get-Command makensis -ErrorAction SilentlyContinue
           if (-not $makensis) {
             Write-Host "makensis 未找到，尝试 choco 安装..."
-            choco install nsis -y --no-progress 2>$null
+            choco install nsis -y --no-progress
+            # choco 只更新机器级 PATH，当前进程的 $env:Path 还是旧的，
+            # 不手动补进来会在同一个 step 里继续报“未找到 makensis”，
+            # 于是只发 ZIP、悄悄漏掉安装包（v2.3.0 踩过）。
+            $nsisDirs = @("${env:ProgramFiles(x86)}\NSIS", "$env:ProgramFiles\NSIS")
+            foreach ($d in $nsisDirs) {
+              if (Test-Path (Join-Path $d "makensis.exe")) {
+                $env:Path = "$d;$env:Path"
+                break
+              }
+            }
             $makensis = Get-Command makensis -ErrorAction SilentlyContinue
           }
           if ($makensis) {
@@ -172,6 +182,10 @@ jobs:
             if ($LASTEXITCODE -ne 0) { Write-Error "cpack NSIS failed"; exit 1 }
           } else {
             Write-Warning "::warning::未找到 makensis，本次只发布免安装 ZIP（没有 Windows 安装包）"
+          }
+          # 用户要的是“能双击装的包”：只有 ZIP 说明 NSIS 没跑起来，宁可失败也别悄悄发出去。
+          if (-not (Get-ChildItem -Filter "VideoEye-*.exe" -File)) {
+            Write-Error "没有产出 NSIS 安装包（makensis 不可用）—— 不发布不含安装包的版本"; exit 1
           }
           Get-ChildItem -Filter "VideoEye-*" -File | ForEach-Object { Write-Host "产出: $($_.Name)  $([math]::Round($_.Length/1MB,1)) MB" }
 
