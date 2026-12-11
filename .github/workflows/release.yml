@@ -26,6 +26,12 @@ on:
 permissions:
   contents: write
 
+# 同一个 tag 只保留最新一次发布流程：重推 tag 时取消上一次还在跑的构建，
+# 避免两个 run 同时往同一个 Release 上传资产。
+concurrency:
+  group: release-${{ github.ref_name }}
+  cancel-in-progress: true
+
 env:
   # 每个 job 都从 CMakeLists.txt 解析得到的真实版本号（见 version-check job）
   ARTIFACT_DIR: release-assets
@@ -386,9 +392,12 @@ jobs:
   # ───────────────────────────────────────────────
   # 3) 汇总：校验和 + 发布
   # ───────────────────────────────────────────────
+  # 发布只依赖 Windows 包：Windows 安装包是本项目的主分发物，Linux 包属于附赠，
+  # 不该因为 Ubuntu runner 卡在 apt / 装依赖而把安装包一起拖住。
+  # 两个平台都成功时，download-artifact 仍会把 Linux 产物一起收进来。
   release:
     name: Publish release
-    needs: [version-check, build-windows, build-linux]
+    needs: [version-check, build-windows]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
