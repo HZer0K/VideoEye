@@ -18,6 +18,7 @@ extern "C" {
 #include <string>
 
 #include "core/analysis/orchestration/MediaInfoAnalyzer.h"
+#include "core/domain/model/CodecDisplayName.h"
 
 namespace {
 
@@ -116,6 +117,46 @@ TEST(MediaInfoFormatTest, FormatsGeneralAndStreamSectionsFromContext) {
 // 静图不写帧率行：png_pipe / image2 的 avg_frame_rate 是解复用器填的 25/1 占位值
 // （image2 的默认 -framerate 25），写进媒体信息框等于把占位值当成事实。
 // 动图（gif）的帧率按帧延时算出，是真值，必须保留 —— 两者不能一刀切。
+// AVI/WAV 音频的 codec_tag 是 16 位 wFormatTag（MP3 = 0x0055、AC-3 = 0x2000），
+// TS 的 codec_tag 是 stream_type（H.264 = 0x1B），都不是 FourCC。以前直接按
+// FourCC 逐字节渲染，MP3 变成 "U[0][0][0]"，Codec ID 是乱码。
+TEST(MediaInfoFormatTest, NumericCodecTagRendersAsHexWhileFourccStaysReadable) {
+    AVFormatContextGuard format;
+    ASSERT_NE(format.get(), nullptr);
+
+    AVStream* video = avformat_new_stream(format.get(), nullptr);
+    ASSERT_NE(video, nullptr);
+    video->codecpar->codec_type = AVMEDIA_TYPE_VIDEO;
+    video->codecpar->codec_id = AV_CODEC_ID_MPEG4;
+    video->codecpar->codec_tag = MKTAG('F', 'M', 'P', '4');
+    video->codecpar->width = 1920;
+    video->codecpar->height = 1080;
+
+    AVStream* audio = avformat_new_stream(format.get(), nullptr);
+    ASSERT_NE(audio, nullptr);
+    audio->codecpar->codec_type = AVMEDIA_TYPE_AUDIO;
+    audio->codecpar->codec_id = AV_CODEC_ID_MP3;
+    audio->codecpar->codec_tag = 0x0055; // WAVE wFormatTag: MP3
+    audio->codecpar->sample_rate = 44100;
+
+    const std::string text = videoeye::MediaInfoAnalyzer::FormatFromContext(format.get(), "D:/media/sample.avi");
+
+    ASSERT_FALSE(text.empty());
+    EXPECT_TRUE(Contains(text, "Codec ID                   : FMP4\n")) << "可打印 FourCC 必须原样保留";
+    EXPECT_TRUE(Contains(text, "Codec ID                   : 55\n")) << "数值 tag 按十六进制输出（MediaInfo 口径）";
+    EXPECT_FALSE(Contains(text, "U[")) << "数值 tag 不能再走 FourCC 渲染（U[0][0][0]）";
+}
+
+TEST(MediaInfoFormatTest, CodecTagTextHandlesNumericAndFourccTags) {
+    using videoeye::model::CodecTagText;
+    EXPECT_EQ("55", CodecTagText(0x0055));   // AVI/WAV MP3
+    EXPECT_EQ("2000", CodecTagText(0x2000)); // AVI AC-3
+    EXPECT_EQ("1B", CodecTagText(0x1B));     // TS stream_type: H.264
+    EXPECT_EQ("mp4a", CodecTagText(MKTAG('m', 'p', '4', 'a')));
+    EXPECT_EQ("FMP4", CodecTagText(MKTAG('F', 'M', 'P', '4')));
+    EXPECT_TRUE(CodecTagText(0).empty());
+}
+
 TEST(MediaInfoFormatTest, StillImageOmitsPlaceholderFrameRateWhileAnimatedKeepsIt) {
     {
         AVFormatContextGuard format;

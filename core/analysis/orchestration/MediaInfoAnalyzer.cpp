@@ -103,11 +103,9 @@ std::string CodecName(const AVCodecParameters* par) {
 }
 
 std::string CodecTag(const AVCodecParameters* par) {
-    if (!par->codec_tag)
-        return std::string();
-    char buf[AV_FOURCC_MAX_STRING_SIZE] = {0};
-    av_fourcc_make_string(buf, par->codec_tag);
-    return buf;
+    // 16 位数值 tag（AVI/WAV 的 wFormatTag、TS 的 stream_type）不是 FourCC，
+    // 按 FourCC 渲染会变成 "U[0][0][0]"，统一交给 CodecTagText 判定。
+    return model::CodecTagText(par->codec_tag);
 }
 
 std::string PixFmtName(int pix_fmt) {

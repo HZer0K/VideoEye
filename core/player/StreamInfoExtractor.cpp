@@ -65,22 +65,6 @@ std::string FormatPixels(int v) {
     return std::to_string(v) + " pixels";
 }
 
-std::string FourCC(uint32_t tag) {
-    if (tag == 0)
-        return {};
-    char s[5];
-    s[0] = static_cast<char>(tag & 0xFF);
-    s[1] = static_cast<char>((tag >> 8) & 0xFF);
-    s[2] = static_cast<char>((tag >> 16) & 0xFF);
-    s[3] = static_cast<char>((tag >> 24) & 0xFF);
-    s[4] = '\0';
-    for (int i = 0; i < 4; ++i) {
-        if (s[i] == '\0')
-            s[i] = ' ';
-    }
-    return std::string(s);
-}
-
 std::string GetMetadata(AVDictionary* dict, const char* key) {
     if (!dict || !key)
         return {};
@@ -531,7 +515,7 @@ StreamInfoExtractor::ExtractResult StreamInfoExtractor::Extract(AVFormatContext*
                 info.video.format_profile = profile;
         }
         {
-            std::string tag = FourCC(vp->codec_tag);
+            std::string tag = model::CodecTagText(vp->codec_tag);
             if (!tag.empty())
                 info.video.codec_id = tag;
             else if (vdesc && vdesc->name)
@@ -626,7 +610,7 @@ StreamInfoExtractor::ExtractResult StreamInfoExtractor::Extract(AVFormatContext*
             const char* name = avcodec_get_name(ap->codec_id);
             info.audio.format = name ? std::string(name) : "";
         }
-        info.audio.codec_id = FourCC(ap->codec_tag);
+        info.audio.codec_id = model::CodecTagText(ap->codec_tag);
         info.audio.duration = info.extractor.duration;
         int64_t audio_bit_rate = ap->bit_rate;
         if (audio_bit_rate <= 0 && ap->sample_rate > 0 && ap->ch_layout.nb_channels > 0) {
