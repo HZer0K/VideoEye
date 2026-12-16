@@ -503,9 +503,24 @@ jobs:
         if: runner.os == 'Linux'
         run: cmake --preset ${{ matrix.preset }} ${{ steps.ffmpeg.outputs.cmake_args }}
 
+      # 构建日志落盘: 下一步的编译告警门禁要按行号判"本次改动有没有引入新告警"。
+      # `set -o pipefail` 不能省 —— 不加的话 `cmake --build | tee` 的退出码永远是 tee 的,
+      # 编译失败也会被当成成功，后面所有步骤都跑在错误的前提上。
       - name: Build (tests)
         if: runner.os == 'Linux'
-        run: cmake --build --preset ${{ matrix.preset }}
+        run: |
+          set -o pipefail
+          cmake --build --preset ${{ matrix.preset }} 2>&1 | tee build-warnings.log
+
+      # 编译告警门禁: 只拦「落在本次 diff 新增行上」的告警。
+      # 为什么不是全仓 -Werror: 存量告警一屏，门一开就红，最后只能被关掉；
+      # 为什么不是单纯 report-only: 那就和没开一样，新代码里的真问题照样没人看。
+      # 判据、边界与自测见 scripts/warning_gate.py / scripts/test_warning_gate.py。
+      - name: Compiler warnings on changed lines
+        if: runner.os == 'Linux'
+        run: |
+          python3 scripts/test_warning_gate.py
+          python3 scripts/warning_gate.py --log build-warnings.log --workspace "$PWD"
 
       # clang-tidy 摸底: .clang-tidy 配置存在但从未被机器执行过(钩子只查格式)。
       # 全量跑必然是一屏存量告警(modernize-use-auto / concat-nested-namespaces /
@@ -580,18 +595,19 @@ jobs:
         if: runner.os == 'Linux'
         run: ctest --preset ${{ matrix.preset }}
 
-  # ─────────────── 覆盖率摸底 ───────────────
+  # ─────────────── 覆盖率棘轮 ───────────────
   # 147 组 ctest 全绿只证明"跑过了", 不证明"解析/播放/UI 的代码都被执行过"。
-  # 这个 job 用 gcc --coverage + gcovr 出一份按目录的覆盖率, 先拿基线再逐步收紧。
+  # 这个 job 用 gcc --coverage + gcovr 出一份按目录的覆盖率。
   #
-  # 第一轮刻意 **report-only**: 基线未知时挂 fail-under 只会逼着大家把阈值改成 0。
-  # 拿到基线后, 下一步按模块设门槛(优先 core/analysis 解析层), 见
-  # 本地性能文档与构建说明中的覆盖率小节。
+  # 判据是**棘轮**而不是绝对阈值: 当前值低于已提交基线 - 0.5pp 就红。绝对阈值只能
+  # 拍脑袋, 而"删掉一半测试也没人红"是这套报告此前真实的状态(report-only)。
+  # 基线文件 tests/coverage/baseline_linux.json 由首次运行生成候选、人工确认后提交；
+  # 在那之前脚本只告警不判红（见 scripts/coverage_ratchet.py 顶部说明）。
   #
   # 只汇总 core/ infrastructure/ ui/: tests 与 third_party 的代码不该算进分母。
   # (预编译 FFmpeg 是二进制, 本来就没有 .gcda。)
   coverage:
-    name: Coverage (linux, report-only)
+    name: Coverage (linux, ratchet)
     runs-on: ubuntu-latest
 
     steps:
@@ -621,7 +637,7 @@ jobs:
       - name: Run ctest (coverage)
         run: ctest --preset linux-coverage
 
-      - name: Coverage report (report-only)
+      - name: Coverage report
         run: |
           set -euo pipefail
           gcovr -r . \
@@ -632,11 +648,22 @@ jobs:
             --exclude 'third_party/' \
             --exclude 'build/' \
             --xml-pretty --xml coverage.xml \
+            --json coverage.json --json-pretty \
             --html-details coverage.html \
             --txt coverage.txt \
             --print-summary
           echo "===== 覆盖率基线 ====="
-          echo "本 job 只产出基线, 不设阈值; 阈值收紧前请先看 coverage.txt 的模块分布。"
+          echo "按模块的下滑判定交给下一步（scripts/coverage_ratchet.py）。"
+
+      # 棘轮门禁: 覆盖率只能不下滑。基线文件还没提交时只告警并产出候选文件 ——
+      # 首次就把 CI 卡死, 结果只会是把这道门删掉。
+      - name: Coverage ratchet
+        run: |
+          python3 scripts/test_coverage_ratchet.py
+          python3 scripts/coverage_ratchet.py \
+            --json coverage.json \
+            --baseline tests/coverage/baseline_linux.json \
+            --candidate-out coverage-baseline-candidate.json
 
       - name: Upload coverage artifacts
         uses: actions/upload-artifact@v4
@@ -644,8 +671,10 @@ jobs:
           name: coverage-report
           path: |
             coverage.xml
+            coverage.json
             coverage*.html
             coverage.txt
+            coverage-baseline-candidate.json
 
   # ─────────────── 内存 / 数据竞争体检 ───────────────
   # 单独一个 job，不并进 test：sanitizer 会把测试跑得慢一个量级、产出也大，

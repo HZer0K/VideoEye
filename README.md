@@ -301,10 +301,10 @@ TSan 会报 Qt6 自身的数据竞争（Qt 不是 TSan-clean 的库），真红�
 |---|---|
 | 测试可执行文件 | 197 |
 | ctest 用例组（gtest 可执行文件） | 197 |
-| python 脚本用例组（非 gtest） | 20 |
-| gtest 用例声明（含 `TEST` / `TEST_F` / `TEST_P`） | 2823 |
+| python 脚本用例组（非 gtest） | 22 |
+| gtest 用例声明（含 `TEST` / `TEST_F` / `TEST_P`） | 2825 |
 
-启用测试且找到 Python 时，静态注册的 ctest 用例组共 **217 = 197 + 20**。
+启用测试且找到 Python 时，静态注册的 ctest 用例组共 **219 = 197 + 22**。
 这里统计源码中的测试声明，不代表本次已运行通过的数量；参数化测试运行时可能展开成多个用例。
 <!-- END GENERATED TEST SUMMARY -->
 
@@ -312,6 +312,24 @@ TSan 会报 Qt6 自身的数据竞争（Qt 不是 TSan-clean 的库），真红�
 CI 和 ctest 使用 `python scripts/summarize_tests.py --check-readme` 验证快照，
 无需在工作流中维护另一份测试数量。统计包含 `tests/` 根目录及其子目录中的 C++ 用例声明，
 并单独统计直接调用 Python 的 ctest 组；脚本自测同时验证新增用例会使旧快照失效。
+
+### 编译告警与覆盖率门禁
+
+编译告警默认打开（MSVC `/W4`、GCC/Clang `-Wall -Wextra`），但**不拦构建**：存量告警
+一屏，直接开 `-Werror` 只会逼着人把门关掉。真正拦截的是 CI 的
+`scripts/warning_gate.py` —— 只判「落在本次 diff 新增行上」的告警，存量文件被顺带碰一下
+不会被逼着先清理全文件。判据、边界与判别力自测写在脚本顶部（`scripts/test_warning_gate.py`）。
+
+覆盖率用**棘轮**而不是绝对阈值：低于已提交基线 0.5 个百分点就红
+（`scripts/coverage_ratchet.py`）。基线文件由首次运行生成候选（artifact 里的
+`coverage-baseline-candidate.json`），确认后提交到 `tests/coverage/baseline_linux.json`；
+在那之前只告警不判红，免得这道门一上线就把所有人挡住。本地跑法：
+
+```bash
+python scripts/test_warning_gate.py
+python scripts/warning_gate.py --log build-warnings.log --workspace "$PWD"
+python scripts/coverage_ratchet.py --json coverage.json --baseline tests/coverage/baseline_linux.json
+```
 
 跑之前注意：架构规则那 10 条脚本用例用「`VIDEOEYE_ROOT` 或当前目录」当仓库根，所以 CMake 里给它们
 钉了 `WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}`。不加的话 ctest 的工作目录是

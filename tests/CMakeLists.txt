@@ -199,6 +199,14 @@ if(VIDEOEYE_PYTHON_EXE)
              COMMAND ${VIDEOEYE_PYTHON_EXE} ${CMAKE_CURRENT_SOURCE_DIR}/../scripts/summarize_tests.py --check-readme)
     add_test(NAME TestSummarySelfTests
              COMMAND ${VIDEOEYE_PYTHON_EXE} ${CMAKE_CURRENT_SOURCE_DIR}/../scripts/test_summarize_tests.py)
+    # 编译告警 / 覆盖率两个棘轮门禁的判别力自测。
+    # 它们都靠「比较方向」和「diff 区间」这类写反了也不会报错的逻辑（覆盖率涨了判红、
+    # 新增行算成存量），所以和架构审计一样配一份自测把退出码钉死。
+    # 真正的门禁在 CI 里跑（需要构建日志 / gcovr 结果），本地 ctest 只盯判据本身。
+    add_test(NAME WarningGateSelfTests
+             COMMAND ${VIDEOEYE_PYTHON_EXE} ${CMAKE_CURRENT_SOURCE_DIR}/../scripts/test_warning_gate.py)
+    add_test(NAME CoverageRatchetSelfTests
+             COMMAND ${VIDEOEYE_PYTHON_EXE} ${CMAKE_CURRENT_SOURCE_DIR}/../scripts/test_coverage_ratchet.py)
     # 结论语义门禁的判别力自测。真值采集（--update-golden）与全量语料 check 都在
     # 离线侧跑（要外部几 GB 语料树），这里只守「门禁坏了会不会自己发现」：
     # 单字段改坏 / 白名单无声膨胀 / 结果表缺行 / 字段全空 / INDEX 漂移 / 宽高互换

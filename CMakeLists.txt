@@ -46,6 +46,45 @@ if(MSVC)
 endif()
 
 # ============================================================
+# 编译告警
+#
+# 此前只对 MSVC 设了 /permissive- /Zc:__cplusplus /utf-8，GCC/Clang 侧一条告警
+# 开关都没有：未使用变量、隐式窄化、变量遮蔽、返回类型不一致、可疑的位运算这些
+# 编译器本来就白送的问题，全靠人读代码。clang-tidy 硬门只覆盖改动文件的十几个
+# 语义检查，补不上这一层的缺口。
+#
+# 分两步走，与 clang-tidy 的策略一致：
+#   1) VIDEOEYE_COMPILER_WARNINGS（默认 ON）只负责"把告警打出来"，不拦构建；
+#   2) VIDEOEYE_WARNINGS_AS_ERRORS（默认 OFF）供 CI / 本地自检把告警升级为错误。
+#
+# 为什么默认打开第一步: 告警不是错误，存量噪声只会让日志变长；而它一旦关着，
+# 新代码写出的真问题就一直没人看见。
+#
+# 存量噪声的处理原则：只压制"确实改不了或故意为之"的类别，不整体 -w。
+#   * unused-parameter / C4100: 回调签名、虚函数覆盖里的形参常常故意不用，
+#     逐个加 (void)param 或改名会把重点淹没在噪声里。
+# 新增 -Wno-xxx / /wdxxxx 请在提交说明里写清为什么。
+# ============================================================
+option(VIDEOEYE_COMPILER_WARNINGS "打开编译器告警（MSVC /W4；GCC/Clang -Wall -Wextra）" ON)
+option(VIDEOEYE_WARNINGS_AS_ERRORS "把编译告警升级为错误（CI / 本地自检用）" OFF)
+
+if(VIDEOEYE_COMPILER_WARNINGS)
+    if(MSVC)
+        add_compile_options(/W4 /wd4100)
+    else()
+        add_compile_options(-Wall -Wextra -Wno-unused-parameter)
+    endif()
+endif()
+
+if(VIDEOEYE_WARNINGS_AS_ERRORS)
+    if(MSVC)
+        add_compile_options(/WX)
+    else()
+        add_compile_options(-Werror)
+    endif()
+endif()
+
+# ============================================================
 # 编译缓存 (ccache)
 #
 # 为什么加: CI 每次都是干净 runner，Linux 侧同一个 commit 的全量构建要从头编
