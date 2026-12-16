@@ -16,6 +16,7 @@
 #include "core/domain/model/QcReport.h"
 #include "core/qc/QcAnalyzeRequest.h"
 #include "core/reporting/QcReportExporter.h"
+#include "core/reporting/QcReportSections.h"
 #include "infrastructure/serialization/Json.h"
 #include "tests/support/PdfVerifier.h"
 
@@ -1559,9 +1560,13 @@ TEST(QcReportExporterTest, PdfWrapsOverlongLinesInsteadOfDrawingPastTheMargin) {
 // ============================================================
 // 章节一致性：纯文本（= PDF 正文）与 HTML 必须落同样多的章节
 //
-// 这两个格式各自维护一份"该输出哪些章节"的清单，谁多一节谁少一节都不会编译报错，
-// 于是「流列表」「规则快照」在 HTML / JSON 里存在了两三个版本，纯文本与 PDF 里
+// 历史上这两个格式各自维护一份"该输出哪些章节"的清单，谁多一节谁少一节都不会编译
+// 报错，于是「流列表」「规则快照」在 HTML / JSON 里存在了两三个版本，纯文本与 PDF 里
 // 一个字都没有 —— PDF 恰恰是交付与存档最常用的那一版。
+//
+// 现在"出哪些节 + 什么顺序"统一由 PlanQcReportSections() 决定，两端迭代同一份计划，
+// 结构上不可能只在一端多出一节。下面这张对照表退化为**对外契约**：章节名与顺序改了
+// 要显式改表（下游按名字取内容的脚本才不会静默失配），同时守住"标题表与枚举同步"。
 //
 // 所以这里不用关键词抽查（抽查天生会漏掉整节，本轮就是这么漏的），改成：
 //   * 先把两格式实际输出的章节名全抓出来；
@@ -1570,8 +1575,8 @@ TEST(QcReportExporterTest, PdfWrapsOverlongLinesInsteadOfDrawingPastTheMargin) {
 // 新增章节必须同步这张表和两端实现，代价很小，收益是以后不可能再静默漂移。
 // ============================================================
 
-std::set<std::string> CollectTextSections(const std::string& text) {
-    std::set<std::string> titles;
+std::vector<std::string> CollectTextSectionsInOrder(const std::string& text) {
+    std::vector<std::string> titles;
     std::istringstream in(text);
     std::string line;
     while (std::getline(in, line)) {
@@ -1584,10 +1589,15 @@ std::set<std::string> CollectTextSections(const std::string& text) {
             std::string title = line.substr(4, line.size() - 7);
             while (!title.empty() && (title.back() == ' ' || title.back() == '\t'))
                 title.pop_back();
-            titles.insert(title);
+            titles.push_back(title);
         }
     }
     return titles;
+}
+
+std::set<std::string> CollectTextSections(const std::string& text) {
+    const std::vector<std::string> ordered = CollectTextSectionsInOrder(text);
+    return std::set<std::string>(ordered.begin(), ordered.end());
 }
 
 // 按**出现顺序**抓（顺序有语义，见 HtmlSectionsAppearInTheDocumentedOrder）。
@@ -1922,8 +1932,8 @@ TEST(QcReportExporterTest, SubtitleAuxChapterCarriesStreamsCuesAndTimecode) {
 //     才知道流列表里那些数字能推到什么结论；
 //   * 「规则快照」在最后 —— 先给结论，依据殿后。
 //
-// BuildHtml 现在就是一串 Append* 调用（章节各自独立成函数之后，挪一行就换顺序、且不会
-// 有任何编译错误），所以顺序必须由用例钉死在 kSectionPairs 上。
+// 顺序改由 PlanQcReportSections() 一处决定（两端都按它迭代），但计划本身也是一串
+// push_back，挪一行同样不会有任何编译错误，所以顺序仍必须由用例钉死在 kSectionPairs 上。
 TEST(QcReportExporterTest, HtmlSectionsAppearInTheDocumentedOrder) {
     const std::string html = QcReportExporter::BuildHtml(MakeEnrichedBundle());
     const std::vector<std::string> actual = CollectHtmlSectionsInOrder(html);
@@ -1934,7 +1944,66 @@ TEST(QcReportExporterTest, HtmlSectionsAppearInTheDocumentedOrder) {
 
     // 覆盖守护：抓不到任何 h2 时下面的逐项比对会退化成空转。
     ASSERT_FALSE(actual.empty()) << "一个 h2 都没抓到 —— 抓取辅助函数或 HTML 结构变了";
-    EXPECT_EQ(actual, expected) << "HTML 章节顺序与 kSectionPairs 不一致（BuildHtml 的调用顺序被改过？）";
+    EXPECT_EQ(actual, expected) << "HTML 章节顺序与 kSectionPairs 不一致（章节计划里的顺序被改过？）";
+}
+
+// 枚举与标题表必须一对一：新增章节却忘了在 QcReportSectionTitle 里登记时，
+// 标题会落成「未知章节」—— 报告照样能导出，只是读者看到的是一个占位符。
+TEST(QcReportExporterTest, EveryReportSectionHasBothTitles) {
+    for (std::size_t i = 0; i < videoeye::reporting::kQcReportSectionCount; ++i) {
+        const auto& titles =
+            videoeye::reporting::QcReportSectionTitle(static_cast<videoeye::reporting::QcReportSection>(i));
+        EXPECT_FALSE(std::string(titles.text).empty()) << "第 " << i << " 节缺纯文本标题";
+        EXPECT_FALSE(std::string(titles.html).empty()) << "第 " << i << " 节缺 HTML 标题";
+        EXPECT_NE(std::string(titles.text), "未知章节")
+            << "第 " << i << " 节没在 QcReportSectionTitle 里登记（kQcReportSectionCount 与枚举脱节？）";
+    }
+}
+
+// 计划就是两端共同的输出顺序：kSectionPairs 的每一对标题、顺序都必须与计划一致，
+// 且两种格式**实际输出**的顺序也要与计划逐项相等。以前这条链路靠两端各自维护，
+// 现在只要计划对，两端就不可能各说各话。
+TEST(QcReportExporterTest, SectionPlanDrivesBothRenderersInOrder) {
+    const QcExportBundle bundle = MakeEnrichedBundle();
+    const std::vector<videoeye::reporting::QcReportSection> plan = videoeye::reporting::PlanQcReportSections(bundle);
+    ASSERT_EQ(plan.size(), std::size(kSectionPairs))
+        << "计划里的章节数与 kSectionPairs 不一致 —— 新增/删除章节后请同步对照表";
+
+    std::vector<std::string> expected_text;
+    std::vector<std::string> expected_html;
+    for (std::size_t i = 0; i < plan.size(); ++i) {
+        const auto& titles = videoeye::reporting::QcReportSectionTitle(plan[i]);
+        EXPECT_EQ(std::string(titles.text), std::string(kSectionPairs[i].text_title))
+            << "第 " << i << " 个计划的纯文本标题与对照表不一致";
+        EXPECT_EQ(std::string(titles.html), std::string(kSectionPairs[i].html_title))
+            << "第 " << i << " 个计划的 HTML 标题与对照表不一致";
+        expected_text.push_back(titles.text);
+        expected_html.push_back(titles.html);
+    }
+
+    EXPECT_EQ(CollectTextSectionsInOrder(QcReportExporter::BuildText(bundle)), expected_text);
+    EXPECT_EQ(CollectHtmlSectionsInOrder(QcReportExporter::BuildHtml(bundle)), expected_html);
+}
+
+// 省略也必须两端一致。历史坑：HTML 的「流列表」「规则快照」是无条件输出的空表，
+// 纯文本没数据时整节省略 —— 同一份报告换个格式就凭空多出两节空内容，读的人会以为
+// 流列表查过且为空。现在"出不出"由同一份计划决定，下面把这条钉死。
+TEST(QcReportExporterTest, EmptyReportDropsStreamAndRuleSectionsInBothFormats) {
+    const QcExportBundle bundle = MakeBundle(0); // 无流、无规则快照
+    const std::string text = QcReportExporter::BuildText(bundle);
+    const std::string html = QcReportExporter::BuildHtml(bundle);
+
+    EXPECT_EQ(text.find("--- 流列表 ---"), std::string::npos);
+    EXPECT_EQ(html.find("<h2>流列表</h2>"), std::string::npos);
+    EXPECT_EQ(text.find("--- 规则快照 ---"), std::string::npos);
+    EXPECT_EQ(html.find("<h2>规则快照</h2>"), std::string::npos);
+
+    // 无论有没有数据都必须有的两节：空问题清单写的是"未发现问题"，
+    // 评分/结论段是整份报告的主结论。
+    EXPECT_NE(text.find("--- 汇总 ---"), std::string::npos);
+    EXPECT_NE(html.find("<h2>总体结论</h2>"), std::string::npos);
+    EXPECT_NE(text.find("--- 问题清单 ---"), std::string::npos);
+    EXPECT_NE(html.find("<h2>问题清单</h2>"), std::string::npos);
 }
 
 } // namespace

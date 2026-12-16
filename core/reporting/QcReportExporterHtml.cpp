@@ -1,6 +1,7 @@
 #include "core/reporting/QcReportExporter.h"
 
 #include "core/reporting/QcReportExporterInternal.h"
+#include "core/reporting/QcReportSections.h"
 #include "core/reporting/ReportIntegrityFacts.h"
 
 #include <algorithm>
@@ -177,16 +178,18 @@ const char* SeverityClass(model::IssueSeverity severity) {
 }
 
 // ===========================================================================
-// BuildHtml 的章节（一节一个函数，由 BuildHtml 按固定顺序调用）
+// BuildHtml 的章节（一节一个函数，由 AppendSectionHtml 按章节计划调用）
 //
 // 拆开的理由不是 382 行这个数字本身：那一坨里混着 11 个章节，改任何一处都得先确认自己
 // 没顺手碰坏隔壁章节的 </table>，而"新增一节"只能往中间插。拆开之后每节自带表头与收尾，
-// 加一节 = 加一个函数 + 一行调用。
+// 加一节 = 加一个枚举值 + 加一个函数 + 在分派里加一行。
 //
-// ❗ 约定一：每个 Append* 只往 out 后面追加，不返回字符串。
-// ❗ 约定二：章节**顺序**仍由 BuildHtml 决定 —— 顺序是有语义的（"证据与覆盖"必须排在
-//   "流列表"之前：读者要先知道哪些维度真跑了，才知道后面的数字能推到什么结论）。
-//   挪动顺序请改调用处，并同步 test_qc_report_exporter 的 kSectionPairs。
+// ❗ 约定一：每个 Append* 只往 out 后面追加，不返回字符串；标题（<h2>）由分派统一写，
+//   函数内部不再重复。
+// ❗ 约定二：章节**出不出、顺序是什么**由 QcReportSections 的 PlanQcReportSections()
+//   决定，纯文本后端迭代的是同一份计划。顺序有语义（"证据与覆盖"必须排在"流列表"之前：
+//   读者要先知道哪些维度真跑了，才知道后面的数字能推到什么结论），所以改顺序请改计划，
+//   并同步 test_qc_report_exporter 的 kSectionPairs。
 // ===========================================================================
 
 // 文档头 + 内联样式。报告要单文件交付，样式不能外链。
@@ -227,7 +230,6 @@ void AppendVerdict(std::ostringstream& out, const qc::QcRunResult& run) {
     const model::QcReport& report = run.report;
     const std::string verdict_class = (report.score >= 90.0) ? "pass" : ((report.score >= 70.0) ? "warn" : "fail");
 
-    out << "  <h2>总体结论</h2>\n";
     out << "  <p class=\"score " << verdict_class << "\">" << Fixed(report.score, 1) << " / 100 — "
         << Html(report.verdict) << "</p>\n";
     // 覆盖不全必须紧贴评分：100/100 + "通过"下面若没有这一行，读者会把一次
@@ -271,7 +273,6 @@ void AppendVerdict(std::ostringstream& out, const qc::QcRunResult& run) {
 }
 
 void AppendIssueList(std::ostringstream& out, const model::QcReport& report) {
-    out << "  <h2>问题清单</h2>\n";
     if (report.issues.empty()) {
         out << "  <p>未发现问题。</p>\n";
         return;
@@ -296,9 +297,6 @@ void AppendIssueList(std::ostringstream& out, const model::QcReport& report) {
 // 放在流列表**之前**：读者要先知道"哪些维度真跑了、覆盖多少"，才知道后面那些数字能推到
 // 什么结论。
 void AppendCoverageTable(std::ostringstream& out, const model::AnalysisResult& analysis) {
-    if (analysis.dimensions.empty())
-        return;
-    out << "  <h2>证据与覆盖</h2>\n";
     out << "  <p class=\"meta\">“结论可用”是唯一权威口径：只有该维度确实执行、"
            "能力完整、无扫描失败且覆盖达标时才成立。未执行的行会写明原因。</p>\n";
     out << "  <table>\n    <tr><th>维度</th><th>状态</th><th>能力</th><th>结论可用</th>"
@@ -332,9 +330,6 @@ void AppendCoverageTable(std::ostringstream& out, const model::AnalysisResult& a
 
 // 参数变化时间线（阶段 1）。
 void AppendParameterTimelines(std::ostringstream& out, const model::AnalysisResult& analysis) {
-    if (analysis.parameter_timelines.empty())
-        return;
-    out << "  <h2>参数变化时间线</h2>\n";
     for (const model::ParameterTimeline& timeline : analysis.parameter_timelines) {
         out << "  <h3>视频流 #" << timeline.stream_index;
         if (!timeline.codec_name.empty())
@@ -378,9 +373,6 @@ void AppendParameterTimelines(std::ostringstream& out, const model::AnalysisResu
 // HTML 报告是给人快速扫的，所以这里给统计表 + 前若干帧的解码/显示对照，
 // 全量逐帧明细仍以 JSON 为准（几千行塞进 HTML 没人看，还会拖慢打开）。
 void AppendFrameOrder(std::ostringstream& out, const model::AnalysisResult& analysis) {
-    if (analysis.frame_order_timelines.empty())
-        return;
-    out << "  <h2>帧级显示顺序</h2>\n";
     out << "  <p class=\"meta\">H.264 / HEVC / VVC 来自逐 slice / PH 解析出的 POC；VP9 没有 POC，"
            "由 show_frame / show_existing_frame 的显示事件序还原成「显示序号」；"
            "AV1 用帧头里的 order_hint（模 2^bits 的环形量，已按 get_relative_dist 解环）。"
@@ -441,9 +433,6 @@ void AppendFrameOrder(std::ostringstream& out, const model::AnalysisResult& anal
 // 由「证据与覆盖」说明。逐条 GOP 明细与曲线留给 UI / CSV，这里只落摘要。
 void AppendBitrateGop(std::ostringstream& out, const model::AnalysisResult& analysis) {
     const model::BitrateGopAnalysis& bg = analysis.bitrate_gop;
-    if (bg.total_frames <= 0 && bg.gop_count <= 0)
-        return;
-    out << "  <h2>码率与 GOP</h2>\n";
     out << "  <table>\n    <tr><th>指标</th><th>值</th></tr>\n";
     out << "    <tr><td>统计窗口</td><td>" << Fixed(bg.window_seconds, 1) << " s（时长 "
         << Fixed(bg.duration_seconds, 3) << " s）</td></tr>\n";
@@ -500,10 +489,7 @@ void AppendBitrateGop(std::ostringstream& out, const model::AnalysisResult& anal
 // 只有真的跑过这一维度才落节：默认关闭，没跑时落空表会让人读成"逐帧看完整片
 // 都没问题"。没跑的原因在「证据与覆盖」里 visual_quality 一行。
 void AppendVisualQc(std::ostringstream& out, const model::AnalysisResult& analysis) {
-    if (!analysis.visual_qc.analyzed)
-        return;
     const model::VisualDefectReport& visual = analysis.visual_qc;
-    out << "  <h2>画质 QC</h2>\n";
     out << "  <p class=\"meta\">无参考画面体检：黑场 / 冻结 / 花屏 / 模糊 / 闪烁 / 过曝欠曝 / "
            "色偏 / 隔行梳齿 / 黑边。这一维度需要完整解码主视频流（默认关闭），"
            "按采样帧率抽帧分析。</p>\n";
@@ -557,7 +543,6 @@ void AppendVisualQc(std::ostringstream& out, const model::AnalysisResult& analys
 }
 
 void AppendStreamList(std::ostringstream& out, const model::AnalysisResult& analysis) {
-    out << "  <h2>流列表</h2>\n";
     out << "  <table>\n    <tr><th>#</th><th>类型</th><th>编码</th><th>Profile</th>"
            "<th>分辨率 / 采样率</th><th>码率</th><th>帧数 / 包数</th></tr>\n";
     for (const auto& stream : analysis.streams) {
@@ -580,9 +565,6 @@ void AppendStreamList(std::ostringstream& out, const model::AnalysisResult& anal
 //
 // 先出横向对照表（多语言/评论轨一眼可比），主轨的详细指标由 AppendMainTrackAudioQc 给。
 void AppendPerTrackAudioQc(std::ostringstream& out, const model::AnalysisResult& analysis) {
-    if (analysis.audio_qc_streams.empty())
-        return;
-    out << "  <h2>音频 QC（逐轨）</h2>\n";
     out << "  <p class=\"meta\">共 " << analysis.audio_qc_tracks_analyzed << " / " << analysis.audio_qc_tracks_total
         << " 条音轨参与分析。每条轨的覆盖率独立计算 —— 轨数对上不代表每条都跑满。</p>\n";
     out << "  <table>\n    <tr><th>流</th><th>声道布局</th><th>采样率</th><th>积分响度</th>"
@@ -612,9 +594,7 @@ void AppendPerTrackAudioQc(std::ostringstream& out, const model::AnalysisResult&
 }
 
 void AppendMainTrackAudioQc(std::ostringstream& out, const model::AudioQcResult& qc) {
-    if (!qc.analyzed)
-        return;
-    out << "  <h2>响度与音频 QC（主音轨）</h2>\n  <table>\n    <tr><th>指标</th><th>值</th></tr>\n";
+    out << "  <table>\n    <tr><th>指标</th><th>值</th></tr>\n";
     out << "    <tr><td>积分响度</td><td>" << Fixed(qc.integrated_lufs, 2) << " LUFS</td></tr>\n";
     out << "    <tr><td>真峰值</td><td>" << Fixed(qc.true_peak_dbtp, 2) << " dBTP</td></tr>\n";
     out << "    <tr><td>响度范围 LRA</td><td>" << Fixed(qc.loudness_range_lu, 2) << " LU</td></tr>\n";
@@ -628,9 +608,6 @@ void AppendMainTrackAudioQc(std::ostringstream& out, const model::AudioQcResult&
 // 规则只在命中时才有 detail，未命中什么都不留，所以"扫了多少包、是否扫完"要由
 // 报告自己说，否则 container.ts.* 的未命中无法区分"没问题"与"没证据"。
 void AppendTransportStream(std::ostringstream& out, const model::TransportStreamInfo& ts) {
-    if (!ts.applicable)
-        return;
-    out << "  <h2>MPEG-TS 传输层</h2>\n";
     if (!ts.analyzed) {
         out << "  <p class=\"meta\">未拿到传输层结论，以下 container.ts.* 规则的未命中"
                "只代表没有证据，不代表没有问题。";
@@ -689,14 +666,11 @@ void AppendSubtitleAux(std::ostringstream& out, const model::AnalysisResult& ana
     const bool subtitle_analyzed = analysis.subtitle.analyzed;
     const bool timecode_analyzed = analysis.timecode.analyzed;
     const bool aux_analyzed = analysis.aux_data.analyzed;
-    if (!subtitle_analyzed && !timecode_analyzed && !aux_analyzed)
-        return;
 
     const model::SubtitleAnalysisResult& sub = analysis.subtitle;
     const model::TimecodeAnalysisResult& tc = analysis.timecode;
     const model::AuxiliaryDataResult& aux = analysis.aux_data;
 
-    out << "  <h2>字幕与辅助数据</h2>\n";
     if (subtitle_analyzed) {
         int stream_level = 0;
         for (const model::SubtitleIssue& issue : sub.issues) {
@@ -776,7 +750,6 @@ void AppendSubtitleAux(std::ostringstream& out, const model::AnalysisResult& ana
 }
 
 void AppendComparisonTable(std::ostringstream& out, const qc::QcComparison& comparison) {
-    out << "  <h2>文件对比</h2>\n";
     out << "  <p class=\"meta\">原文件: " << Html(comparison.left_path)
         << " ｜ 对比文件: " << Html(comparison.right_path) << " ｜ 差异项: " << comparison.DifferentCount() << "</p>\n";
     out << "  <table>\n    <tr><th>分组</th><th>字段</th><th>原文件</th><th>对比文件</th>"
@@ -794,7 +767,6 @@ void AppendComparisonTable(std::ostringstream& out, const qc::QcComparison& comp
 // 规则快照：让结论可复现。同一份文件换一套阈值会得到完全不同的判定，报告里不带快照时，
 // "没报问题"和"阈值放得很宽"在纸面上长得一模一样。
 void AppendRuleSnapshot(std::ostringstream& out, const model::QcReport& report) {
-    out << "  <h2>规则快照</h2>\n";
     out << "  <table>\n    <tr><th>规则</th><th>类别</th><th>阈值</th><th>启用</th></tr>\n";
     for (const auto& rule : report.rules) {
         out << "    <tr><td>" << Html(rule.name) << " (" << Html(rule.id) << ")</td><td>"
@@ -809,6 +781,61 @@ void AppendFooter(std::ostringstream& out) {
         << "</p>\n</body>\n</html>\n";
 }
 
+// 章节分派。
+//
+// ❗ 章节的"出不出现"由 QcReportSections 的章节计划统一决定，这里不再重复判断 ——
+// 两端各写一份 if 正是漂移的来源（历史上 HTML 的「流列表」「规则快照」无条件输出，
+// 而纯文本没数据时整节省略，同一份结论换格式就少两节）。switch 不写 default，
+// 新增枚举值遗漏时 -Wswitch 会告警，告警门禁拦在 diff 上。
+void AppendSectionHtml(std::ostringstream& out, QcReportSection section, const QcExportBundle& bundle) {
+    out << "  <h2>" << Html(QcReportSectionTitle(section).html) << "</h2>\n";
+    const qc::QcRunResult& run = bundle.run;
+    switch (section) {
+    case QcReportSection::Summary:
+        AppendVerdict(out, run);
+        break;
+    case QcReportSection::Issues:
+        AppendIssueList(out, run.report);
+        break;
+    case QcReportSection::Coverage:
+        AppendCoverageTable(out, run.analysis);
+        break;
+    case QcReportSection::ParameterTimelines:
+        AppendParameterTimelines(out, run.analysis);
+        break;
+    case QcReportSection::FrameOrder:
+        AppendFrameOrder(out, run.analysis);
+        break;
+    case QcReportSection::BitrateGop:
+        AppendBitrateGop(out, run.analysis);
+        break;
+    case QcReportSection::VisualQc:
+        AppendVisualQc(out, run.analysis);
+        break;
+    case QcReportSection::Streams:
+        AppendStreamList(out, run.analysis);
+        break;
+    case QcReportSection::PerTrackAudio:
+        AppendPerTrackAudioQc(out, run.analysis);
+        break;
+    case QcReportSection::MainTrackAudio:
+        AppendMainTrackAudioQc(out, run.analysis.audio_qc);
+        break;
+    case QcReportSection::TransportStream:
+        AppendTransportStream(out, run.analysis.ts_transport);
+        break;
+    case QcReportSection::SubtitleAux:
+        AppendSubtitleAux(out, run.analysis);
+        break;
+    case QcReportSection::Comparison:
+        AppendComparisonTable(out, bundle.comparison);
+        break;
+    case QcReportSection::RuleSnapshot:
+        AppendRuleSnapshot(out, run.report);
+        break;
+    }
+}
+
 } // namespace
 
 // ===========================================================================
@@ -816,30 +843,15 @@ void AppendFooter(std::ostringstream& out) {
 // ===========================================================================
 
 std::string QcReportExporter::BuildHtml(const QcExportBundle& bundle) {
-    const qc::QcRunResult& run = bundle.run;
-    const model::QcReport& report = run.report;
+    const model::QcReport& report = bundle.run.report;
 
-    // 章节顺序就是输出顺序（顺序有语义 —— 见各 Append* 上方的注释）。
+    // 章节顺序与"出不出这一节"都来自 PlanQcReportSections()（纯文本用的是同一份计划），
+    // 这里只负责按序渲染 —— 谁也不能再在某一端悄悄多出/少掉一节。
     std::ostringstream out;
     AppendDocumentHead(out, report);
-    AppendTitleAndMeta(out, bundle, run, report);
-    AppendVerdict(out, run);
-    AppendIssueList(out, report);
-    // 证据与覆盖必须排在流列表之前：读者要先知道"哪些维度真跑了、覆盖多少"，
-    // 才知道后面那些数字能推到什么结论。
-    AppendCoverageTable(out, run.analysis);
-    AppendParameterTimelines(out, run.analysis);
-    AppendFrameOrder(out, run.analysis);
-    AppendBitrateGop(out, run.analysis);
-    AppendVisualQc(out, run.analysis);
-    AppendStreamList(out, run.analysis);
-    AppendPerTrackAudioQc(out, run.analysis);
-    AppendMainTrackAudioQc(out, run.analysis.audio_qc);
-    AppendTransportStream(out, run.analysis.ts_transport);
-    AppendSubtitleAux(out, run.analysis);
-    if (bundle.has_comparison)
-        AppendComparisonTable(out, bundle.comparison);
-    AppendRuleSnapshot(out, report);
+    AppendTitleAndMeta(out, bundle, bundle.run, report);
+    for (const QcReportSection section : PlanQcReportSections(bundle))
+        AppendSectionHtml(out, section, bundle);
     AppendFooter(out);
     return out.str();
 }
