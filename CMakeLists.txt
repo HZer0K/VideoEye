@@ -383,123 +383,8 @@ set(CMAKE_RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
 set(CMAKE_LIBRARY_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/lib)
 set(CMAKE_ARCHIVE_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/lib)
 
-# 源文件 (CONFIGURE_DEPENDS: 新增/删除文件自动触发重新配置)
-#
-# 按模块目录分开 glob —— 一个 glob 对应一个 CMake target，目录归属就是依赖边界。
-file(GLOB_RECURSE UI_SOURCES CONFIGURE_DEPENDS "ui/*.cpp")
-file(GLOB UI_HEADERS CONFIGURE_DEPENDS "ui/*.h")
-# ui/charts 单独成一个 target（见下面 VideoEyeUiCharts）：
-# MetricChartWidget 是十几个分析页共用的曲线底座，也是这些页的测试唯一需要
-# 额外编进来的 Q_OBJECT 类。独立成库后，测试链库即可，不必每个目标各编一份。
-file(GLOB_RECURSE CHART_SOURCES CONFIGURE_DEPENDS "ui/charts/*.cpp" "ui/charts/*.h")
-# ui/theme 单独成一个 target（见下面 VideoEyeUiTheme）：
-# AppTheme.cpp 有 600 行 QSS，三个组件测试各自把它编进 exe（连同 VideoEyeUi 一共 4 份）。
-# 独立成库后只编一份，需要主题工具的测试链库即可。
-file(GLOB_RECURSE THEME_SOURCES CONFIGURE_DEPENDS "ui/theme/*.cpp" "ui/theme/*.h")
-# ui/reporting_panel 单独成一个 target（见下面 VideoEyeReportingPanel）。
-#
-# 它是 ui/ 里带后台线程的页面，单独成库后，只需要这一页的测试可以只链它，
-# 不必把整个 UI 库拉进来。
-file(GLOB_RECURSE REPORTING_PANEL_SOURCES CONFIGURE_DEPENDS
-    "ui/reporting_panel/*.cpp" "ui/reporting_panel/*.h")
-list(FILTER UI_SOURCES EXCLUDE REGEX "ui/reporting_panel/")
-# 曲线控件走 VideoEyeUiCharts，避免同一个 Q_OBJECT 类在两个 target 里各跑一次 AUTOMOC。
-list(FILTER UI_SOURCES EXCLUDE REGEX "ui/charts/")
-# 主题工具走 VideoEyeUiTheme（Reason: 同一份 AppTheme.cpp 不该在 4 个 target 里各编一次）
-list(FILTER UI_SOURCES EXCLUDE REGEX "ui/theme/")
-# 分析页的四张记录表 / 宏块控件走 VideoEyeUiAnalysisWidgets（见下面同名 target）：
-# 它们只吃 Qt + domain + infrastructure，却被 VideoEyeUi 与 5 个组件测试各自编译，
-# 同一份 .cpp（连同 moc）编了 6 遍。独立成库后只编一份，测试链库即可。
-#
-# 刻意只收这 4 个：FramePacketView / StreamOverviewView 分别依赖 FFmpeg 常量与
-# VideoEyeReporting，收进来会让"只想测表格"的目标一并拖上分析/报告层。
-file(GLOB_RECURSE ANALYSIS_WIDGET_SOURCES CONFIGURE_DEPENDS
-    "ui/analysis_panel/AudioFrameTableWidget.cpp" "ui/analysis_panel/AudioFrameTableWidget.h"
-    "ui/analysis_panel/MacroblockView.cpp" "ui/analysis_panel/MacroblockView.h"
-    "ui/analysis_panel/PacketTableWidget.cpp" "ui/analysis_panel/PacketTableWidget.h"
-    "ui/analysis_panel/VideoFrameTableWidget.cpp" "ui/analysis_panel/VideoFrameTableWidget.h")
-list(FILTER UI_SOURCES EXCLUDE
-    REGEX "ui/analysis_panel/(AudioFrameTableWidget|MacroblockView|PacketTableWidget|VideoFrameTableWidget)\\.")
-# 入口不属于 UI 库：主程序只编译 ui/app/main.cpp，其余 ui/*.cpp 进 VideoEyeUi。
-list(FILTER UI_SOURCES EXCLUDE REGEX "ui/app/main\\.cpp$")
-# 分析页组件（ui/analysis_panel）、码流页、流媒体页与 AnalysisFacade 单独成一个
-# target（见下面 VideoEyeUiAnalysisPages）：它们此前全在 VideoEyeUi 里，导致每个
-# 页面组件测试只能手列 .cpp 重编（新增子视图忘了同步就是 LNK2019）。
-# 独立成库后测试链库即可，页面源清单只在这一个 glob 里维护。
-file(GLOB_RECURSE ANALYSIS_PANEL_SOURCES CONFIGURE_DEPENDS
-    "ui/analysis_panel/*.cpp" "ui/analysis_panel/*.h"
-    "ui/bitstream_panel/*.cpp" "ui/bitstream_panel/*.h"
-    "ui/streaming_panel/*.cpp" "ui/streaming_panel/*.h"
-    "ui/AnalysisFacade.cpp" "ui/AnalysisFacade.h")
-# 四个记录表 / 宏块控件已在 VideoEyeUiAnalysisWidgets（见上面 ANALYSIS_WIDGET_SOURCES），
-# 不要在新库里重复 AUTOMOC。
-list(FILTER ANALYSIS_PANEL_SOURCES EXCLUDE
-    REGEX "ui/analysis_panel/(AudioFrameTableWidget|MacroblockView|PacketTableWidget|VideoFrameTableWidget)\\.")
-list(FILTER UI_SOURCES EXCLUDE REGEX "ui/analysis_panel/")
-list(FILTER UI_SOURCES EXCLUDE REGEX "ui/bitstream_panel/")
-list(FILTER UI_SOURCES EXCLUDE REGEX "ui/streaming_panel/")
-list(FILTER UI_SOURCES EXCLUDE REGEX "ui/AnalysisFacade\\.")
-# AnalysisFacade.h 带 Q_OBJECT，moc 只能在新库里生成一份。
-list(FILTER UI_HEADERS EXCLUDE REGEX "ui/AnalysisFacade\\.h")
-
-file(GLOB_RECURSE DOMAIN_SOURCES CONFIGURE_DEPENDS "core/domain/*.cpp" "core/domain/*.h")
-file(GLOB_RECURSE INFRA_SOURCES CONFIGURE_DEPENDS "infrastructure/*.cpp" "infrastructure/*.h")
-file(GLOB_RECURSE MEDIA_SOURCES CONFIGURE_DEPENDS "core/media/*.cpp" "core/media/*.h")
-file(GLOB_RECURSE ANALYSIS_SOURCES CONFIGURE_DEPENDS "core/analysis/*.cpp" "core/analysis/*.h")
-# 码流参数集 / slice / SEI 的解析器单独成一个 target（见下面 VideoEyeCodec）：
-# 它们是 analysis 里唯一"只吃 domain + media、不碰 FFmpeg 函数"的一块，而解析器
-# 单测（H.264/HEVC/AV1/VVC/VP9/音频位流）目前要各自重编一遍同一份 .cpp。
-# 独立成库后测试链库即可，既不必重复编译，也不必把整层 analysis 与 FFmpeg 拖进来。
-file(GLOB_RECURSE CODEC_SOURCES CONFIGURE_DEPENDS
-    "core/analysis/codec/*.cpp" "core/analysis/codec/*.h")
-list(FILTER ANALYSIS_SOURCES EXCLUDE REGEX "core/analysis/codec/")
-# 容器 / 流媒体解析器单独成一个 target（见下面 VideoEyeAnalysisPackage）：
-# 它们只吃 domain / media / infrastructure，不 include 任何 FFmpeg 或 Qt 头，而对应的
-# 单测刻意不链整层 analysis（以免把 FFmpeg 拖进来）—— 以前只能各自手列 .cpp 重编。
-# ContainerStructureAnalyzer（分发器，自己 include libavformat）与 FormatDetector
-# 仍留在 VideoEyeAnalysis：前者需要 FFmpeg，后者只有一份、不值得为它拆目录。
-file(GLOB_RECURSE ANALYSIS_PACKAGE_SOURCES CONFIGURE_DEPENDS
-    "core/analysis/container/*.cpp" "core/analysis/container/*.h"
-    "core/analysis/streaming/*.cpp" "core/analysis/streaming/*.h")
-list(FILTER ANALYSIS_PACKAGE_SOURCES EXCLUDE REGEX "ContainerStructureAnalyzer\\.")
-list(FILTER ANALYSIS_SOURCES EXCLUDE REGEX "core/analysis/(container|streaming)/")
-# quality 里的三个纯 C++ 分析器（音频 QC / 码率 GOP / 视觉缺陷）单独成一个 target
-# （见下面 VideoEyeAnalysisQuality）：它们只吃 domain / infrastructure，一行 libav
-# include 都没有，却因同属 VideoEyeAnalysis 被三个单测各自手列 .cpp 重编。
-# 拆出去之后测试链库即可，也不必为了一次单测把 FFmpeg 拖进来。
-file(GLOB_RECURSE ANALYSIS_QUALITY_SOURCES CONFIGURE_DEPENDS
-    "core/analysis/quality/AudioQcAnalyzer.cpp" "core/analysis/quality/AudioQcAnalyzer.h"
-    "core/analysis/quality/BitrateGopAnalyzer.cpp" "core/analysis/quality/BitrateGopAnalyzer.h"
-    "core/analysis/quality/VisualDefectAnalyzer.cpp" "core/analysis/quality/VisualDefectAnalyzer.h")
-list(FILTER ANALYSIS_SOURCES EXCLUDE
-    REGEX "core/analysis/quality/(AudioQcAnalyzer|BitrateGopAnalyzer|VisualDefectAnalyzer)\\.")
-# 分发器仍在 analysis 层：从上面那次目录级排除里单独取回来。
-file(GLOB_RECURSE ANALYSIS_DISPATCH_SOURCES CONFIGURE_DEPENDS
-    "core/analysis/container/ContainerStructureAnalyzer.cpp"
-    "core/analysis/container/ContainerStructureAnalyzer.h")
-list(APPEND ANALYSIS_SOURCES ${ANALYSIS_DISPATCH_SOURCES})
-file(GLOB_RECURSE PLAYBACK_SOURCES CONFIGURE_DEPENDS "core/player/*.cpp" "core/player/*.h")
-file(GLOB_RECURSE EXPORTER_SOURCES CONFIGURE_DEPENDS "core/exporter/*.cpp" "core/exporter/*.h")
-# core/qc 拆成两个 target（见下面 VideoEyeQcRules / VideoEyeQc）：
-# 规则表 / 模板 / 报告格式是纯 std:: + domain 的"判定口径"，一行 Qt、FFmpeg 都没有；
-# 只有执行器（QcRunner / BatchQcRunner）才需要 AnalysisEngine。拆开之后，
-# "只想按规则表评一份 AnalysisResult"的调用方（诊断页、规则单测、报告格式枚举）
-# 不必再为了链接执行器把整层 analysis 与 FFmpeg 拖进编译/链接图。
-file(GLOB_RECURSE QC_SOURCES CONFIGURE_DEPENDS "core/qc/*.cpp" "core/qc/*.h")
-file(GLOB_RECURSE QC_EXECUTOR_SOURCES CONFIGURE_DEPENDS "core/qc/*.cpp" "core/qc/*.h")
-list(FILTER QC_SOURCES EXCLUDE REGEX "core/qc/(QcRunner|BatchQcRunner)\\.")
-list(FILTER QC_EXECUTOR_SOURCES INCLUDE REGEX "core/qc/(QcRunner|BatchQcRunner)\\.")
-file(GLOB_RECURSE REPORTING_SOURCES CONFIGURE_DEPENDS "core/reporting/*.cpp" "core/reporting/*.h")
-# --- repair: 视频修复（诊断 / 规划 / 执行 / 验证）---
-# 只依赖 domain（值类型）、media（ISOBMFF 解析）、ffmpeg_io（打开/读取超时）与
-# FFmpeg 动态库；报告由 core/reporting 单独导出，所以 repair 不链报告层。
-file(GLOB_RECURSE REPAIR_SOURCES CONFIGURE_DEPENDS "core/repair/*.cpp" "core/repair/*.h")
-file(GLOB_RECURSE FFMPEGTOOL_SOURCES CONFIGURE_DEPENDS "core/ffmpeg/*.cpp" "core/ffmpeg/*.h")
-file(GLOB_RECURSE QTADAPTER_SOURCES CONFIGURE_DEPENDS "core/qt/*.cpp" "core/qt/*.h")
-file(GLOB_RECURSE FFMPEG_IO_SOURCES CONFIGURE_DEPENDS "core/ffmpeg_io/*.cpp" "core/ffmpeg_io/*.h")
-
-# ui/*.h 里有 Q_OBJECT：头文件和源文件都只挂给 VideoEyeUi，同一个类只会生成
-# 一份 moc_*.cpp；主程序不再单独编译 UI 源/头，避免 LNK2005 与 ODR 违规。
+# 源文件清单已随 target 定义拆到各目录的 CMakeLists.txt（见下面“模块目标”一节的
+# add_subdirectory）。一个 glob 对应一个 target，目录归属就是依赖边界。
 
 set(CMAKE_AUTOMOC ON)
 set(CMAKE_AUTORCC ON)
@@ -542,415 +427,40 @@ function(videoeye_add_module name)
     add_library(${name} STATIC ${ARGN})
     # 所有模块的 include 都写成从仓库根算起（"core/analysis/xxx.h"），所以只需要根目录。
     target_include_directories(${name} PUBLIC
-        ${CMAKE_CURRENT_SOURCE_DIR}
+        ${PROJECT_SOURCE_DIR}
         ${VIDEOEYE_GENERATED_INCLUDE_DIR}
     )
     set_target_properties(${name} PROPERTIES AUTOMOC ON)
     videoeye_register_pch_candidate(${name})
 endfunction()
 
-# --- domain: 结果类型 / 值对象，谁都能用，自己不依赖任何人 ---
-videoeye_add_module(VideoEyeDomain ${DOMAIN_SOURCES})
-# domain 层零 Qt、零 FFmpeg：全部模型字段都是 std:: 容器（vector/map/string/optional），
-# 编译期不拉 Qt6::Core，任何上层想只依赖 domain 就能编译（测试、命令行工具等）。
-# Qt 类型与 domain 之间的转换统一收在 core/qt/ 与各生产侧的显式 toStdString() / fromStdString()。
-# Q_DECLARE_METATYPE 之类的 Qt 反射需求集中在 core/qt/DomainMetatypes.h。
-
-# --- infrastructure: 配置 / JSON / 日志 / 后台任务 ---
-videoeye_add_module(VideoEyeInfrastructure ${INFRA_SOURCES})
-target_link_libraries(VideoEyeInfrastructure PUBLIC Threads::Threads)
-
-# --- ffmpeg_io: FFmpeg 阻塞 IO 的中断/超时（叶子模块） ---
-# 只依赖 FFmpeg 公共头，不 include 任何 core/ 层 —— 因此 analysis / playback /
-# exporter 三条链路都能安全地依赖它，不用把"取消能不能及时生效"各写一遍
-# （以前它住在 analysis 里，导出层够不着，于是导出的取消在网络输入下完全失效）。
-videoeye_add_module(VideoEyeFfmpegIo ${FFMPEG_IO_SOURCES})
-target_link_libraries(VideoEyeFfmpegIo
-    PUBLIC FFmpeg::avformat
-           FFmpeg::avutil
-)
-
-# --- media: 容器与码流的字节级解析 ---
-videoeye_add_module(VideoEyeMedia ${MEDIA_SOURCES})
-target_link_libraries(VideoEyeMedia
-    PUBLIC VideoEyeDomain
-    PRIVATE VideoEyeInfrastructure
-)
-
-# --- codec: 码流参数集 / slice / SEI 解析（analysis 的叶子层）---
-# 与 media 的关系: media 解容器字节，codec 解容器里/裸流里的编码层语法。
-# 这一层只用 FFmpeg 的 AVCodecID 枚举做分派（头文件级依赖），不调用任何 avcodec
-# 函数 —— 所以 FFmpeg 只挂 PRIVATE，链它的测试不会被迫链接 FFmpeg 运行库。
-videoeye_add_module(VideoEyeCodec ${CODEC_SOURCES})
-target_link_libraries(VideoEyeCodec
-    PUBLIC VideoEyeDomain
-           VideoEyeMedia
-    PRIVATE VideoEyeInfrastructure
-            FFmpeg::avcodec
-)
-
-# --- analysis-package: 容器 / 流媒体解析器（analysis 的叶子层）---
-# 这一层不 include 任何 FFmpeg 或 Qt 头：解析器只读文件字节、产出 domain 结果类型。
-# 单独成库的直接收益是"只测解析器"的目标可以链它，而不必为了一次单测把整层 analysis
-# 与 FFmpeg 拖进来，也避免同一份 TsStructureAnalyzer.cpp / HlsManifestAnalyzer.cpp
-# 在每个测试目标里各编一遍。
-videoeye_add_module(VideoEyeAnalysisPackage ${ANALYSIS_PACKAGE_SOURCES})
-target_link_libraries(VideoEyeAnalysisPackage
-    PUBLIC VideoEyeDomain
-           # EbmlAnalyzer.h 的公共接口带着 core/media/detail/ParserLimits.h。
-           VideoEyeMedia
-    PRIVATE VideoEyeInfrastructure
-)
-
-# --- analysis-quality: 三个不碰 FFmpeg 的分析器（analysis 的叶子层）---
-# AudioQcAnalyzer / BitrateGopAnalyzer / VisualDefectAnalyzer 只 include domain 结果
-# 类型、infrastructure 的 Logger 与 analysis 的 header-only 文本工具，没有任何
-# libav 调用。单独成库后，对应单测链库即可（以前各编一份 .cpp），也不会被迫把
-# 整层 analysis 与 FFmpeg 拖进测试的链接闭包。
-videoeye_add_module(VideoEyeAnalysisQuality ${ANALYSIS_QUALITY_SOURCES})
-target_link_libraries(VideoEyeAnalysisQuality
-    PUBLIC VideoEyeDomain
-    PRIVATE VideoEyeInfrastructure
-)
-
-# --- analysis: 各分析器与 orchestration ---
-videoeye_add_module(VideoEyeAnalysis ${ANALYSIS_SOURCES})
-# FFmpeg 与 Qt 挂 PUBLIC 而不是 PRIVATE: 这一层有多个公共头文件直接 include libav*
-# （stream/StreamAnalyzer.h、container/ContainerStructureAnalyzer.h、
-#   quality/QualityAnalyzer.h、quality/MacroblockAnalyzer.h），任何 include 它们的人
-# 都必须拿到 FFmpeg 的 include 目录，而静态库的 PRIVATE 依赖只传 link、不传目录。
-# 同理 VideoEyeMedia 也是 PUBLIC: codec/BitstreamAnalyzer.h 的公开接口带着
-# utils::ExtradataFormat（AnalyzeWithFormat），成员也是 utils::NalUnit / ObuUnit，
-# 头文件本身就要求调用方能看见 core/media/codec/ExtradataTypes.h。
-# 想要降级成 PRIVATE，得先把这些 media 类型从该头文件里挪走（转 domain 或 pimpl）。
-target_link_libraries(VideoEyeAnalysis
-    PUBLIC VideoEyeDomain
-           VideoEyeMedia
-           # 分析编排的内部头（orchestration/detail/AnalysisPipeline.h）直接持有 codec 层的解析器
-           # ParameterSetTracker / VideoEsInspector / InBandParameterSets），
-           # 所以这条边必须是 PUBLIC。
-           VideoEyeCodec
-           FFmpeg::avcodec
-           FFmpeg::avformat
-           FFmpeg::avutil
-           FFmpeg::swscale
-           FFmpeg::swresample
-        # 这里已经完全不挂 Qt 了（Gui 更早摘掉，Core 于 analysis 去 Qt 时摘掉）：
-        # core/analysis 的公开头文件现在只吐 std::string / std::vector / 结果类型，
-        # 一层 Qt 符号都不漏，所以谁链 VideoEyeAnalysis 都不该白拿 Qt 的 include 目录
-        # 和编译期宏（UNICODE / _UNICODE 等）。
-        #
-        # 想要 Qt 的调用方必须自己显式链(Qt6::Core / Qt6::Widgets)—— 别再从 analysis
-        # 白拿。这一条现在是 scripts/audit_qt_analysis_border.py 守着的：
-        # core/analysis 里再出现任何 Qt 名字就算违规，审计与编译双重拦下。
-    PRIVATE VideoEyeInfrastructure
-            # 容器 / 流媒体解析器与 FormatDetector 已下沉到叶子库；analysis 的编排
-            # 只在 .cpp 里调用它们（公共头不 include），所以这条边保持 PRIVATE。
-            VideoEyeAnalysisPackage
-            # 三个 FFmpeg-free 分析器（音频 QC / 码率 GOP / 视觉缺陷）
-            VideoEyeAnalysisQuality
-            # 分析器的打开/探测阶段装 FFmpeg 中断回调（core/ffmpeg_io）
-            VideoEyeFfmpegIo
-)
-
-# --- playback: 播放会话 / 解码 / 抽帧 / 可视化 ---
-videoeye_add_module(VideoEyePlayback ${PLAYBACK_SOURCES})
-# MediaPlayer::StartMediaExport 直接用 exporter::MediaExporter，这条边一直存在，
-# 只是以前大家都链 VideoEyeCore 所以看不出来。
-# 同理：MediaPlayer.h / PlaybackSession.h 里有 AVFormatContext* 与 QImage。
-target_link_libraries(VideoEyePlayback
-    PUBLIC VideoEyeDomain
-           FFmpeg::avcodec
-           FFmpeg::avformat
-           FFmpeg::avutil
-           FFmpeg::swscale
-           FFmpeg::swresample
-           Qt6::Core
-           Qt6::Gui
-           # PUBLIC: MediaPlayer.h 里直接持有 ffmpeg_io::AvInterruptState 成员
-           # （打开/探测阶段的中断状态，生命周期必须覆盖上下文 —— 见该成员注释）
-           VideoEyeFfmpegIo
-           # PUBLIC(不是 PRIVATE): VideoEyePlayback 的**公共头**直接 include 了
-           # core/qt/QtWorkerOwner.h —— MediaPlayer.h / ExportController.h 都把它当作
-           # 成员类型使用。任何 include 这两个头的目标都必须拿到 VideoEyeQtAdapters 的
-           # include 目录与编译定义；PRIVATE 只会把这条边藏进静态库内部，外部目标要么
-           # 编译不过、要么白拿 Qt 的 include/宏。评审 P2-8 点名的正是这条"声明成
-           # PRIVATE 但公共头依赖它"的不一致。
-           # （它是**头文件依赖**才必须 PUBLIC；Analysis/Exporter/Infrastructure 只出现在
-           #   实现里，保持 PRIVATE，别顺手一起放大出去。）
-           VideoEyeQtAdapters
-    PRIVATE VideoEyeAnalysis
-            VideoEyeExporter
-            VideoEyeInfrastructure
-            # OpenController.cpp 的 DiagnoseUnopenableFile 直接用 core/media/probe/FileProbe.h。
-            # 以前靠 VideoEyeAnalysis 的 PUBLIC 边间接拿到，属于"能编过但没声明"的隐式依赖。
-            VideoEyeMedia
-)
-if(WIN32)
-    # WASAPI: CoCreateInstance 在 ole32
-    # D3D11 视频转换(D3D11VideoConverter): 硬解帧在显存里直接 NV12 -> BGRA
-    target_link_libraries(VideoEyePlayback PRIVATE ole32 d3d11 dxgi)
-elseif(APPLE)
-    find_library(AUDIOTOOLBOX_FRAMEWORK AudioToolbox)
-    if(AUDIOTOOLBOX_FRAMEWORK)
-        target_link_libraries(VideoEyePlayback PRIVATE ${AUDIOTOOLBOX_FRAMEWORK})
-    endif()
-else()
-    # ALSA 走 dlopen，只需 libdl
-    target_link_libraries(VideoEyePlayback PRIVATE ${CMAKE_DL_LIBS})
-endif()
-
-# --- exporter: 转码 / remux 导出 ---
-videoeye_add_module(VideoEyeExporter ${EXPORTER_SOURCES})
-target_link_libraries(VideoEyeExporter
-    PUBLIC VideoEyeDomain
-           FFmpeg::avcodec
-           FFmpeg::avformat
-           FFmpeg::avutil
-           FFmpeg::swscale
-           FFmpeg::swresample
-           Qt6::Core
-    PRIVATE VideoEyeInfrastructure
-            # 导出的取消必须能打断 avformat_open_input / av_read_frame（core/ffmpeg_io）
-            VideoEyeFfmpegIo
-)
-
-# --- repair: 视频修复（诊断 / 规划 / 执行 / 验证）---
-# 切片 J 之前公共头只出现 domain 值类型与 std::，FFmpeg 挂 PRIVATE 即可。
-# 现在 `RepairTranscodeFidelity.h` 是 S08 的可测探测头，直接在头里 include
-# libav* —— 静态库的 PRIVATE 依赖只传 link、不传 include 目录，外部目标
-# （含测试）include 它会撞墙。因此 FFmpeg 三件套挂 PUBLIC（行为中性：现有
-# 消费者本就自带这些运行库，只是补上头文件与编译定义）。
-# media / ffmpeg_io / codec 仍挂 PRIVATE：公共头里没有它们的类型。
-# 报告不在这一层生成 —— repair 不认识 reporting，由表现层单独调用导出器。
-videoeye_add_module(VideoEyeRepair ${REPAIR_SOURCES})
-target_link_libraries(VideoEyeRepair
-    PUBLIC VideoEyeDomain
-           FFmpeg::avcodec
-           FFmpeg::avformat
-           FFmpeg::avutil
-           # 切片 V：音频重编码链要用 swr_convert 把解码出的帧重采样到编码器
-           # 要求的采样率 / 声道 / 样本格式。挂在 PUBLIC 是因为 repair 的调用方
-           # 也会链到这个静态库，PRIVATE 会漏符号（实测 LNK2019 swr_init）。
-           FFmpeg::swresample
-    PRIVATE VideoEyeMedia
-            VideoEyeInfrastructure
-            VideoEyeFfmpegIo
-            # 切片 E：显示顺序要逐帧实测 POC，复用 core/analysis/codec 的追踪器。
-            # 只挂 PRIVATE —— 修复层公共头里没有任何 POC / codec 类型，
-            # 调用方链 repair 不会被迫拿到 codec 的 include 目录。
-            VideoEyeCodec
-)
-
-# --- qc-rules: 规则引擎 / 默认规则 / 模板映射 / 报告格式 ---
-# 这一层只吃 domain 与 infrastructure（模板 JSON），不链分析层：QcRuleEngine 的输入是
-# 已经算好的 model::AnalysisResult，它自己不打开任何文件、不碰 FFmpeg。
-videoeye_add_module(VideoEyeQcRules ${QC_SOURCES})
-target_link_libraries(VideoEyeQcRules
-    PUBLIC VideoEyeDomain
-    PRIVATE VideoEyeInfrastructure
-)
-
-# --- qc: 单文件 / 批量执行器 ---
-# core/qc 一层 Qt 符号都没有：QcRunner 直接跑 AnalysisEngine 回调（不依赖事件循环），
-# 报告与规则全是 std:: 类型。所以这里不再链 Qt6::Core —— 命令行 / headless / 单测
-# 链它就真的不带 Qt 编译环境；需要 Qt 的调用方（UI）自己显式链。
-# 回归证据 = 三个只链 VideoEyeQc 的测试目标：test_qc_runner / test_batch_qc_runner /
-# test_batch_result_model（后两个还会经 PUBLIC 边拿到 QcRules），它们能编过就证明这条边可以不要。
-videoeye_add_module(VideoEyeQc ${QC_EXECUTOR_SOURCES})
-target_link_libraries(VideoEyeQc
-    PUBLIC VideoEyeQcRules
-           VideoEyeDomain
-    PRIVATE VideoEyeAnalysis
-            VideoEyeInfrastructure
-)
-
-# reporting 现在只吃纯结果类型：QC 报告走 QcExportBundle，流统计快照走
-# model::StreamStats（已从 StreamAnalyzer.h 下放到 domain）。因此这一层不需要
-# FFmpeg 的头文件 —— 上一次它挂 FFmpeg，是因为老的 ReportExporter 签名里带着
-# analyzer::StreamStats，而 StreamAnalyzer.h 真的 include 了 libav*。
-videoeye_add_module(VideoEyeReporting ${REPORTING_SOURCES})
-target_link_libraries(VideoEyeReporting
-    PUBLIC VideoEyeDomain
-    # 只链规则层：导出器需要 BatchQcRun / 汇总计数，它们在 QcRules 里；
-    # 执行器（VideoEyeQc）会经 VideoEyeAnalysis 把 FFmpeg 带进链接闭包。
-    PRIVATE VideoEyeQcRules
-            VideoEyeInfrastructure
-)
-
-# --- ffmpegtools: 原生 ffmpeg 命令行工作台 ---
-videoeye_add_module(VideoEyeFfmpegTools ${FFMPEGTOOL_SOURCES})
-# Qt6::Core 挂 PUBLIC（2026-10-07 由 audit_link_visibility 定位后修正）: core/ffmpeg 的
-# 公共头本身就用 Qt 类型 —— FfmpegToolLocator.h / FfmpegCommandCatalog.h /
-# FfmpegCommandParser.h / FfmpegCommandExplainer.h 里是 QString / QStringList，
-# FfmpegProcessRunner.h 还有 QObject / QProcess。挂 PRIVATE 只把依赖藏在库内部，
-# 外部目标 include 这些头时拿不到 Qt 的 include 目录与编译定义。
-target_link_libraries(VideoEyeFfmpegTools
-    PUBLIC Qt6::Core
-    PRIVATE VideoEyeInfrastructure
-)
-
-# --- qt adapters: 把不带 QObject 的执行引擎接进 Qt 信号/线程 (见 core/qt/) ---
-if(QTADAPTER_SOURCES)
-    videoeye_add_module(VideoEyeQtAdapters ${QTADAPTER_SOURCES})
-    # Qt6::Core 挂 PUBLIC: core/qt 的公共头就是 Qt 类型（QtWorkerOwner.h 的 QObject /
-    # QThread、QtAnalysisController.h 的 QObject / QString、DomainMetatypes.h 的
-    # QMetaType），PRIVATE 会把这条边藏进静态库内部 —— P2-8 时外部目标
-    # （VideoEyePlayback）include 这些头拿不到 Qt 的 include 目录，与"公共头依赖必须
-    # 从 PUBLIC 边透出"是同一条规则（scripts/audit_link_visibility.py 守）。
-    target_link_libraries(VideoEyeQtAdapters
-        PUBLIC VideoEyeDomain
-               Qt6::Core
-        PRIVATE VideoEyeAnalysis
-                VideoEyeInfrastructure
-                # RepairController 把 VideoEyeRepair 的引擎接进 TaskManager。
-                VideoEyeRepair
-    )
-endif()
-
-# --- reporting panel: 「报告与批量 QC」页 ---
-# ui/ 其余部分现在统一进 VideoEyeUi；这一页仍保持独立 target，让只测它的目标
-# 可以少链一整层 UI。它本身带后台线程，独立成库也便于单独验证线程语义。
-if(REPORTING_PANEL_SOURCES)
-    videoeye_add_module(VideoEyeReportingPanel ${REPORTING_PANEL_SOURCES})
-    # Qt6::Widgets 挂 PUBLIC: 这个库就是为了"被主程序与测试各自 include
-    # ReportingPanel.h"而拆出来的，而 ReportingPanel.h 本身就是 QWidget 系
-    # （QCheckBox / QTableWidget 等 14 个 Qt 头）。挂 PRIVATE 的话，链它的目标
-    # 编译这一页时直接找不到 Qt 的 include 目录。
-    # VideoEyeQc 挂 PUBLIC: ReportingPanel.h 的公共接口直接暴露 qc::QcProfile /
-    # qc::QcRunResult（成员与私有方法签名），include 这个头的目标必须能看见 core/qc
-    # 的类型。挂在 PRIVATE 只是靠静态库的 link 传播"看起来能编"，与"公共头依赖必须
-    # 从 PUBLIC 边透出"的规则不一致（audit_link_visibility.py 只校验 Qt / FFmpeg
-    # 这类系统依赖，模块间的这条边不归它管）。
-    target_link_libraries(VideoEyeReportingPanel
-        PUBLIC Qt6::Widgets
-               VideoEyeQc
-        PRIVATE VideoEyeReporting
-                VideoEyeInfrastructure
-    )
-endif()
-
-# --- ui/charts: 曲线控件（分析页与测试共用）---
-# 十几个测试目标此前各自把 MetricChartWidget.cpp 编进 exe —— 同一个 Q_OBJECT 类
-# 在 16 个 target 里各跑一次 AUTOMOC（实现与 moc 都被重复编译）。独立成静态库后
-# 只编一份，测试链库即可，链接期也只取用得到的那一份 moc。
-# Qt6::Widgets 挂 PUBLIC: 公共头就是 QWidget 系。
-if(CHART_SOURCES)
-    videoeye_add_module(VideoEyeUiCharts ${CHART_SOURCES})
-    target_link_libraries(VideoEyeUiCharts PUBLIC Qt6::Widgets)
-endif()
-
-# --- ui/theme: 主题工具（调色板 / 字体 / QSS / formatTime）---
-# AppTheme.cpp 是 600 行 QSS，三个组件测试此前各自把它编进 exe。独立成库后只编一份，
-# 测试链库即可；它本身不依赖任何 core 层。
-# Qt6::Gui 挂 PUBLIC: AppTheme.h 的公共接口就是 QColor / QFont / QString；
-# Qt6::Widgets 只需 PRIVATE（applyDarkTheme() 里用 QApplication）。
-if(THEME_SOURCES)
-    videoeye_add_module(VideoEyeUiTheme ${THEME_SOURCES})
-    target_link_libraries(VideoEyeUiTheme
-        PUBLIC Qt6::Gui
-        PRIVATE Qt6::Widgets
-    )
-endif()
-
-# --- ui/analysis_panel 记录表 / 宏块控件（VideoEyeUi 与组件测试共用）---
-# 这 4 个控件此前由 VideoEyeUi 与 5 个测试目标各自编一份 .cpp + moc。独立成库后
-# 只编一份：VideoEyeUi 与测试都链它，AUTOMOC 也只在它这里跑。
-# Qt6::Widgets 挂 PUBLIC: 公共头就是 QWidget 系；domain / infrastructure 也是
-# 公共头依赖（PacketTableWidget.h -> PacketInfo.h，RecordTableModel.h -> PerfMetrics.h）。
-videoeye_add_module(VideoEyeUiAnalysisWidgets ${ANALYSIS_WIDGET_SOURCES})
-target_link_libraries(VideoEyeUiAnalysisWidgets
-    PUBLIC VideoEyeDomain
-           VideoEyeInfrastructure
-           Qt6::Widgets
-    # 两个表格的 .cpp 只取 AV_PICTURE_TYPE_* / AV_PKT_FLAG_* / AVMEDIA_TYPE_* 这类
-    # 编译期常量、不调用 avcodec 函数，所以挂 PRIVATE 就够了；链它的测试不必
-    # 自己再声明 FFmpeg 依赖（以前正是为此在测试里手写 include 目录注释）。
-    # AnalysisPageSupport.h（图表批量提交）只在 .cpp 里用 —— 同样 PRIVATE。
-    PRIVATE VideoEyeUiCharts
-            FFmpeg::avcodec
-)
-
-# --- ui/analysis pages: 分析面板各页 / 码流页 / 流媒体页（与 VideoEye 主库分开）---
-# 这一层是"页面组件 + 建页工厂 + AnalysisFacade"，不含主窗口与播放器。单独成库
-# 之后，页面组件测试链库即可，不必再手列 .cpp；新增一个子视图也不会因为测试
-# CMake 没同步而在链接期报 LNK2019（ARCHITECTURE §5.3 记录的历史坑）。
+# ============================================================
+# 模块目标：按目录装配
 #
-# PUBLIC 边只放**公共头直接需要**的模块：页面头 include Qt Widgets、domain 结果
-# 类型与图表控件（MetricChartWidget）。工厂头已经改成前向声明各页类型，页面头也
-# 不再 include ReportingPanel.h / 记录表控件头 —— 这两块只在 .cpp 里用，挂 PRIVATE
-# 即可（PRIVATE 依赖仍以 LINK_ONLY 形式传播链接，测试链本库不会缺符号）。
-if(ANALYSIS_PANEL_SOURCES)
-    videoeye_add_module(VideoEyeUiAnalysisPages ${ANALYSIS_PANEL_SOURCES})
-    # ui 内部子目录 include（"analysis_panel/..."）与 VideoEyeUi 保持同一套。
-    target_include_directories(VideoEyeUiAnalysisPages PUBLIC
-        ${CMAKE_CURRENT_SOURCE_DIR}/ui
-    )
-    target_link_libraries(VideoEyeUiAnalysisPages
-        PUBLIC Qt6::Widgets
-               VideoEyeDomain
-               VideoEyeUiCharts
-        PRIVATE VideoEyeReportingPanel
-                VideoEyeUiAnalysisWidgets
-                VideoEyeAnalysis
-                VideoEyeQc
-                VideoEyeQcRules
-                VideoEyeReporting
-                VideoEyeMedia
-                VideoEyeInfrastructure
-                VideoEyeUiTheme
-                # FramePacketView.cpp 只取 AV_PICTURE_TYPE_* 等编译期常量
-                FFmpeg::avcodec
-    )
-    # AnalysisFacade.cpp 用 QtAnalysisController（core/qt）。
-    if(QTADAPTER_SOURCES)
-        target_link_libraries(VideoEyeUiAnalysisPages PRIVATE VideoEyeQtAdapters)
-    endif()
-endif()
-
-# --- ui: 主程序界面层 ---
-# 所有 ui/*.cpp（入口除外）编成一个静态库，主程序只保留 ui/app/main.cpp。
-# 好处: UI 组件测试链同一份实现，不必再把整层源码编进测试 exe；同一个 Q_OBJECT
-# 类只在一个 target 里跑 AUTOMOC，ODR / LNK2005 从结构上消失。
-if(UI_SOURCES)
-    videoeye_add_module(VideoEyeUi ${UI_SOURCES} ${UI_HEADERS})
-    # ui 内部有按子目录写的 include（"main_window/MainWindow.h" 等），测试也要
-    # include 这些头，所以 ui/ 挂 PUBLIC。
-    target_include_directories(VideoEyeUi PUBLIC
-        ${CMAKE_CURRENT_SOURCE_DIR}/ui
-    )
-    # Qt6::Widgets 挂 PUBLIC: 公共头就是 QWidget 系。
-    # FFmpeg 挂 PRIVATE: UI 公共头只出现 player::MediaPlayer*（MediaPlayerFwd.h），
-    # 不再 include MediaPlayer.h；需要 FFmpeg 的只是 .cpp 的编译，PRIVATE 已足够。
-    # core 模块挂 PRIVATE: UI 库不对外提供它们的 API；主程序与测试各自显式链
-    # 需要的模块，避免把 VideoEyeUi 变成第二个"全部 PUBLIC"的聚合层。
-    target_link_libraries(VideoEyeUi
-        PUBLIC Qt6::Widgets
-        PRIVATE FFmpeg::avcodec
-                FFmpeg::avformat
-                FFmpeg::avutil
-                FFmpeg::swscale
-                FFmpeg::swresample
-                VideoEyePlayback
-                VideoEyeExporter
-                VideoEyeReporting
-                VideoEyeRepair
-                VideoEyeQc
-                VideoEyeUiCharts
-                VideoEyeUiTheme
-                VideoEyeUiAnalysisWidgets
-                VideoEyeUiAnalysisPages
-                VideoEyeReportingPanel
-                VideoEyeFfmpegTools
-                VideoEyeAnalysis
-                VideoEyeMedia
-                VideoEyeDomain
-                VideoEyeInfrastructure
-    )
-    if(QTADAPTER_SOURCES)
-        target_link_libraries(VideoEyeUi PRIVATE VideoEyeQtAdapters)
-    endif()
-endif()
+# 22 个 target 的定义（源清单 + 依赖边 + PUBLIC/PRIVATE 归属）已拆到各自目录：
+#   infrastructure/CMakeLists.txt       VideoEyeInfrastructure
+#   core/domain/CMakeLists.txt          VideoEyeDomain
+#   core/ffmpeg_io/CMakeLists.txt       VideoEyeFfmpegIo
+#   core/media/CMakeLists.txt           VideoEyeMedia
+#   core/analysis/CMakeLists.txt        VideoEyeCodec / VideoEyeAnalysisPackage /
+#                                       VideoEyeAnalysisQuality / VideoEyeAnalysis
+#   core/player/CMakeLists.txt          VideoEyePlayback
+#   core/exporter/CMakeLists.txt        VideoEyeExporter
+#   core/repair/CMakeLists.txt          VideoEyeRepair
+#   core/qt/CMakeLists.txt              VideoEyeQtAdapters
+#   core/qc/CMakeLists.txt              VideoEyeQcRules / VideoEyeQc
+#   core/reporting/CMakeLists.txt       VideoEyeReporting
+#   core/ffmpeg/CMakeLists.txt          VideoEyeFfmpegTools
+#   ui/CMakeLists.txt                   VideoEyeUiCharts / VideoEyeUiTheme /
+#                                       VideoEyeReportingPanel / VideoEyeUiAnalysisWidgets /
+#                                       VideoEyeUiAnalysisPages / VideoEyeUi
+#
+# 进入顺序 = 依赖方向（细节见 core/CMakeLists.txt）。target 名、依赖边与
+# tests/CMakeLists.txt 里的测试注册都不变。
+# ============================================================
+add_subdirectory(infrastructure)
+add_subdirectory(core)
+add_subdirectory(ui)
 
 # ============================================================
 # 迁移期兼容层已删除
@@ -987,7 +497,7 @@ target_link_libraries(${PROJECT_NAME} PRIVATE
     VideoEyeInfrastructure
     Qt6::Widgets
 )
-if(QTADAPTER_SOURCES)
+if(TARGET VideoEyeQtAdapters)
     target_link_libraries(${PROJECT_NAME} PRIVATE VideoEyeQtAdapters)
 endif()
 
