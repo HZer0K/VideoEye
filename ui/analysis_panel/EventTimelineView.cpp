@@ -27,8 +27,10 @@ constexpr size_t kMaxTimelineRecords = 5000;
 constexpr int kFeatureCount = 3;
 // 曲线窗口上限不再本地定义：统一用 ui/charts/ChartDecimation.h 的 kMaxRecentChartItems。
 } // namespace
-// 注：TrimRecords 原本在这里有一份匿名命名空间副本（与 FramePacketView 那份同语义），
-// 现已统一提到 AnalysisPageSupport.h，本文件直接用共享版本，不再各抄一份。
+// 注：三张表已从 QTableWidget 换成 QTableView + RecordTableModel（与帧表 / 包表
+// 同一套 model/view）。记录住在模型里、单元格文本由 data() 现算，超限淘汰走
+// TrimFront（beginRemoveRows），不再为每条记录乘上列数个 QTableWidgetItem，
+// 也不再靠"清空整表 + 重填"来裁剪。
 
 EventTimelineView::EventTimelineView(QWidget* parent) : QWidget(parent) {
     event_analysis_sub_tabs_ = new QTabWidget(this);
@@ -108,9 +110,24 @@ void EventTimelineView::SetupEventTab() {
     QGroupBox* table_group = new QGroupBox(tr("异常事件"), event_tab_);
     QVBoxLayout* table_layout = new QVBoxLayout(table_group);
 
-    event_table_ = new QTableWidget(0, 8, table_group);
-    event_table_->setHorizontalHeaderLabels(
-        {tr("序号"), tr("级别"), tr("类型"), tr("流索引"), tr("时间戳(s)"), tr("PTS"), tr("摘要"), tr("详情")});
+    using EventSpec = RecordTableModel<AnalysisEventRecord>::ColumnSpec;
+    event_model_ = new RecordTableModel<AnalysisEventRecord>(
+        {
+            EventSpec{tr("序号"), [](const AnalysisEventRecord& r) { return QString::number(r.index); }, {}},
+            EventSpec{tr("级别"), [](const AnalysisEventRecord& r) { return SeverityDisplayName(r.severity); }, {}},
+            EventSpec{tr("类型"), [](const AnalysisEventRecord& r) { return r.type; }, {}},
+            EventSpec{tr("流索引"), [](const AnalysisEventRecord& r) { return QString::number(r.stream_index); }, {}},
+            EventSpec{tr("时间戳(s)"),
+                      [](const AnalysisEventRecord& r) { return QString::number(r.timestamp_seconds, 'f', 6); },
+                      {}},
+            EventSpec{tr("PTS"), [](const AnalysisEventRecord& r) { return QString::number(r.pts); }, {}},
+            EventSpec{tr("摘要"), [](const AnalysisEventRecord& r) { return r.summary; }, {}},
+            EventSpec{tr("详情"), [](const AnalysisEventRecord& r) { return r.detail; }, {}},
+        },
+        this);
+
+    event_table_ = new QTableView(table_group);
+    event_table_->setModel(event_model_);
     event_table_->verticalHeader()->setVisible(false);
     event_table_->setEditTriggers(QAbstractItemView::NoEditTriggers);
     event_table_->setSelectionBehavior(QAbstractItemView::SelectRows);
@@ -128,10 +145,11 @@ void EventTimelineView::SetupEventTab() {
     event_table_->setMinimumWidth(550);
     event_table_->setMinimumHeight(120);
     // 双击跳到该事件发生的位置：异常事件最有用的动作就是"过去看看"。
-    // 行与 analysis_event_records_ 严格一一对应（裁剪时同步删行），直接用行号取时间戳。
-    connect(event_table_, &QTableWidget::cellDoubleClicked, this, [this](int row, int) {
-        if (row >= 0 && static_cast<size_t>(row) < analysis_event_records_.size()) {
-            emit SeekRequested(analysis_event_records_[static_cast<size_t>(row)].timestamp_seconds);
+    // 行与模型记录严格一一对应（没有筛选），直接用行号取时间戳。
+    connect(event_table_, &QTableView::doubleClicked, this, [this](const QModelIndex& index) {
+        const AnalysisEventRecord* record = event_model_->RecordAt(index.row());
+        if (record != nullptr) {
+            emit SeekRequested(record->timestamp_seconds);
         }
     });
 
@@ -166,9 +184,24 @@ void EventTimelineView::SetupSyncTab() {
 
     QGroupBox* table_group = new QGroupBox(tr("同步样本"), sync_tab_);
     QVBoxLayout* table_layout = new QVBoxLayout(table_group);
-    sync_table_ = new QTableWidget(0, 5, table_group);
-    sync_table_->setHorizontalHeaderLabels(
-        {tr("序号"), tr("音频时间(s)"), tr("视频时间(s)"), tr("差值(ms)"), tr("锚点")});
+    using SyncSpec = RecordTableModel<SyncSampleRecord>::ColumnSpec;
+    sync_model_ = new RecordTableModel<SyncSampleRecord>(
+        {
+            SyncSpec{tr("序号"), [](const SyncSampleRecord& r) { return QString::number(r.index); }, {}},
+            SyncSpec{tr("音频时间(s)"),
+                     [](const SyncSampleRecord& r) { return QString::number(r.audio_timestamp_seconds, 'f', 6); },
+                     {}},
+            SyncSpec{tr("视频时间(s)"),
+                     [](const SyncSampleRecord& r) { return QString::number(r.video_timestamp_seconds, 'f', 6); },
+                     {}},
+            SyncSpec{tr("差值(ms)"), [](const SyncSampleRecord& r) { return QString::number(r.diff_ms, 'f', 3); }, {}},
+            SyncSpec{
+                tr("锚点"), [](const SyncSampleRecord& r) { return r.audio_anchor ? tr("音频") : tr("视频"); }, {}},
+        },
+        this);
+
+    sync_table_ = new QTableView(table_group);
+    sync_table_->setModel(sync_model_);
     sync_table_->verticalHeader()->setVisible(false);
     sync_table_->setEditTriggers(QAbstractItemView::NoEditTriggers);
     sync_table_->setSelectionBehavior(QAbstractItemView::SelectRows);
@@ -182,9 +215,10 @@ void EventTimelineView::SetupSyncTab() {
     sync_table_->setMinimumWidth(360);
     sync_table_->setMinimumHeight(120);
     // 双击跳到该同步样本的时间；取音频时间戳，偏移异常时优先看"声音在哪"。
-    connect(sync_table_, &QTableWidget::cellDoubleClicked, this, [this](int row, int) {
-        if (row >= 0 && static_cast<size_t>(row) < sync_sample_records_.size()) {
-            emit SeekRequested(sync_sample_records_[static_cast<size_t>(row)].audio_timestamp_seconds);
+    connect(sync_table_, &QTableView::doubleClicked, this, [this](const QModelIndex& index) {
+        const SyncSampleRecord* record = sync_model_->RecordAt(index.row());
+        if (record != nullptr) {
+            emit SeekRequested(record->audio_timestamp_seconds);
         }
     });
     table_layout->addWidget(sync_table_);
@@ -226,14 +260,28 @@ void EventTimelineView::SetupTimelineTab() {
 
     QGroupBox* table_group = new QGroupBox(tr("时间轴事件"), timeline_tab_);
     QVBoxLayout* table_layout = new QVBoxLayout(table_group);
-    timeline_table_ = new QTableWidget(0, 5, table_group);
-    timeline_table_->setHorizontalHeaderLabels({tr("序号"), tr("类别"), tr("时间戳(s)"), tr("标签"), tr("详情")});
+    using TimelineSpec = RecordTableModel<TimelineEventRecord>::ColumnSpec;
+    timeline_model_ = new RecordTableModel<TimelineEventRecord>(
+        {
+            TimelineSpec{tr("序号"), [](const TimelineEventRecord& r) { return QString::number(r.index); }, {}},
+            TimelineSpec{tr("类别"), [](const TimelineEventRecord& r) { return CategoryDisplayName(r.category); }, {}},
+            TimelineSpec{tr("时间戳(s)"),
+                         [](const TimelineEventRecord& r) { return QString::number(r.timestamp_seconds, 'f', 6); },
+                         {}},
+            TimelineSpec{tr("标签"), [](const TimelineEventRecord& r) { return r.label; }, {}},
+            TimelineSpec{tr("详情"), [](const TimelineEventRecord& r) { return r.detail; }, {}},
+        },
+        this);
+
+    timeline_table_ = new QTableView(table_group);
+    timeline_table_->setModel(timeline_model_);
     timeline_table_->verticalHeader()->setVisible(false);
     timeline_table_->setEditTriggers(QAbstractItemView::NoEditTriggers);
     timeline_table_->setSelectionBehavior(QAbstractItemView::SelectRows);
     timeline_table_->setSelectionMode(QAbstractItemView::SingleSelection);
     timeline_table_->setSortingEnabled(false);
     timeline_table_->horizontalHeader()->setStretchLastSection(true);
+    timeline_table_->horizontalHeader()->setMinimumSectionSize(50);
     timeline_table_->setColumnWidth(0, 80);
     timeline_table_->setColumnWidth(1, 100);
     timeline_table_->setColumnWidth(2, 120);
@@ -241,9 +289,10 @@ void EventTimelineView::SetupTimelineTab() {
     timeline_table_->setMinimumWidth(400);
     timeline_table_->setMinimumHeight(120);
     // 双击跳到该时间轴标记的位置（关键帧/音频采样/异常事件通用）。
-    connect(timeline_table_, &QTableWidget::cellDoubleClicked, this, [this](int row, int) {
-        if (row >= 0 && static_cast<size_t>(row) < timeline_event_records_.size()) {
-            emit SeekRequested(timeline_event_records_[static_cast<size_t>(row)].timestamp_seconds);
+    connect(timeline_table_, &QTableView::doubleClicked, this, [this](const QModelIndex& index) {
+        const TimelineEventRecord* record = timeline_model_->RecordAt(index.row());
+        if (record != nullptr) {
+            emit SeekRequested(record->timestamp_seconds);
         }
     });
     table_layout->addWidget(timeline_table_);
@@ -274,13 +323,12 @@ void EventTimelineView::ResetAnalysisEventList() {
     // 清空列表不受采集开关约束：控制器换媒体时无条件发 Reset，
     // 这里若按开关提前返回，"A 文件采集过 -> 关开关 -> 换 B -> 再开开关"
     // 会把 B 的数据接在 A 的旧行后面。按开关过滤只发生在 Append*。
-    analysis_event_records_.clear();
-    event_table_synced_record_count_ = 0;
+    pending_event_records_.clear();
     event_table_dirty_ = false;
     event_summary_dirty_ = false;
     event_records_trimmed_ = false;
-    if (event_table_) {
-        event_table_->setRowCount(0);
+    if (event_model_) {
+        event_model_->Clear();
     }
     UpdateEventSummary();
 }
@@ -288,7 +336,7 @@ void EventTimelineView::ResetAnalysisEventList() {
 void EventTimelineView::AppendAnalysisEvent(const model::AnalysisEvent& event_info) {
     if (!is_enabled_ || !is_enabled_(static_cast<int>(ViewFeature::Event)))
         return;
-    if (!event_table_) {
+    if (!event_model_) {
         return;
     }
 
@@ -302,20 +350,18 @@ void EventTimelineView::AppendAnalysisEvent(const model::AnalysisEvent& event_in
     record.summary = QString::fromStdString(event_info.summary);
     record.detail = QString::fromStdString(event_info.detail);
 
-    analysis_event_records_.push_back(record);
-    event_table_dirty_ = true;
-    event_summary_dirty_ = true;
-    if (analysis_event_records_.size() > kMaxEventRecords) {
+    // 只入队 + 置脏：真正交给模型在 FlushPending，一次 rowsInserted 通知一批。
+    if (event_model_->record_count() + pending_event_records_.size() > kMaxEventRecords) {
         event_records_trimmed_ = true;
     }
-    // 增量裁剪：到上限后只移除表头一行，不再整表清空重填（见 AnalysisPageSupport.h）。
-    TrimRecordsIncremental(analysis_event_records_, event_table_synced_record_count_, event_table_, kMaxEventRecords);
+    pending_event_records_.push_back(record);
+    event_table_dirty_ = true;
+    event_summary_dirty_ = true;
 }
 
 void EventTimelineView::ResetSyncSampleList() {
     // 同上：清空无条件执行，开关只管收不收新数据。
-    sync_sample_records_.clear();
-    sync_table_synced_record_count_ = 0;
+    pending_sync_records_.clear();
     sync_table_dirty_ = false;
     sync_summary_dirty_ = false;
     sync_records_trimmed_ = false;
@@ -323,8 +369,8 @@ void EventTimelineView::ResetSyncSampleList() {
     sync_total_sample_count_ = 0;
     sync_abs_sum_ms_ = 0.0;
     sync_max_abs_ms_ = 0.0;
-    if (sync_table_) {
-        sync_table_->setRowCount(0);
+    if (sync_model_) {
+        sync_model_->Clear();
     }
     if (sync_series_) {
         sync_series_->Clear();
@@ -341,7 +387,7 @@ void EventTimelineView::ResetSyncSampleList() {
 void EventTimelineView::AppendSyncSample(const model::SyncSample& sample) {
     if (!is_enabled_ || !is_enabled_(static_cast<int>(ViewFeature::Sync)))
         return;
-    if (!sync_table_) {
+    if (!sync_model_) {
         return;
     }
 
@@ -358,24 +404,22 @@ void EventTimelineView::AppendSyncSample(const model::SyncSample& sample) {
     sync_abs_sum_ms_ += abs_diff;
     sync_max_abs_ms_ = std::max(sync_max_abs_ms_, abs_diff);
 
-    sync_sample_records_.push_back(record);
-    sync_table_dirty_ = true;
-    sync_summary_dirty_ = true;
-    if (sync_sample_records_.size() > kMaxSyncRecords) {
+    if (sync_model_->record_count() + pending_sync_records_.size() > kMaxSyncRecords) {
         sync_records_trimmed_ = true;
     }
-    TrimRecordsIncremental(sync_sample_records_, sync_table_synced_record_count_, sync_table_, kMaxSyncRecords);
+    pending_sync_records_.push_back(record);
+    sync_table_dirty_ = true;
+    sync_summary_dirty_ = true;
 }
 
 void EventTimelineView::ResetTimelineEventList() {
     // 同上：清空无条件执行，开关只管收不收新数据。
-    timeline_event_records_.clear();
-    timeline_table_synced_record_count_ = 0;
+    pending_timeline_records_.clear();
     timeline_table_dirty_ = false;
     timeline_summary_dirty_ = false;
     timeline_records_trimmed_ = false;
-    if (timeline_table_) {
-        timeline_table_->setRowCount(0);
+    if (timeline_model_) {
+        timeline_model_->Clear();
     }
     if (timeline_video_series_) {
         timeline_video_series_->Clear();
@@ -398,7 +442,7 @@ void EventTimelineView::ResetTimelineEventList() {
 void EventTimelineView::AppendTimelineEvent(const model::TimelineEvent& event) {
     if (!is_enabled_ || !is_enabled_(static_cast<int>(ViewFeature::Timeline)))
         return;
-    if (!timeline_table_) {
+    if (!timeline_model_) {
         return;
     }
 
@@ -409,14 +453,12 @@ void EventTimelineView::AppendTimelineEvent(const model::TimelineEvent& event) {
     record.label = QString::fromStdString(event.label);
     record.detail = QString::fromStdString(event.detail);
 
-    timeline_event_records_.push_back(record);
-    timeline_table_dirty_ = true;
-    timeline_summary_dirty_ = true;
-    if (timeline_event_records_.size() > kMaxTimelineRecords) {
+    if (timeline_model_->record_count() + pending_timeline_records_.size() > kMaxTimelineRecords) {
         timeline_records_trimmed_ = true;
     }
-    TrimRecordsIncremental(timeline_event_records_, timeline_table_synced_record_count_, timeline_table_,
-                           kMaxTimelineRecords);
+    pending_timeline_records_.push_back(record);
+    timeline_table_dirty_ = true;
+    timeline_summary_dirty_ = true;
 }
 
 QString EventTimelineView::CategoryDisplayName(model::TimelineEventCategory category) {
@@ -456,13 +498,14 @@ QString EventTimelineView::TrimNote(bool trimmed, int max_count) {
 // ---------------------------------------------------------------------------
 
 void EventTimelineView::UpdateEventSummary() {
-    if (!event_summary_label_)
+    if (!event_summary_label_ || !event_model_)
         return;
 
+    const auto& records = event_model_->records();
     int error_count = 0;
     int warning_count = 0;
     int info_count = 0;
-    for (const auto& record : analysis_event_records_) {
+    for (const auto& record : records) {
         if (record.severity == model::AnalysisEventSeverity::Error) {
             error_count++;
         } else if (record.severity == model::AnalysisEventSeverity::Warning) {
@@ -473,7 +516,7 @@ void EventTimelineView::UpdateEventSummary() {
     }
 
     event_summary_label_->setText(tr("总事件数: %1 | 错误: %2 | 警告: %3 | 信息: %4%5")
-                                      .arg(analysis_event_records_.size())
+                                      .arg(records.size())
                                       .arg(error_count)
                                       .arg(warning_count)
                                       .arg(info_count)
@@ -481,7 +524,7 @@ void EventTimelineView::UpdateEventSummary() {
 }
 
 void EventTimelineView::UpdateSyncSummary() {
-    if (!sync_summary_label_)
+    if (!sync_summary_label_ || !sync_model_)
         return;
 
     const QString trim_note = TrimNote(sync_records_trimmed_, static_cast<int>(kMaxSyncRecords));
@@ -495,20 +538,21 @@ void EventTimelineView::UpdateSyncSummary() {
     const double mean_abs = sync_abs_sum_ms_ / static_cast<double>(sync_total_sample_count_);
     sync_summary_label_->setText(tr("样本数: %1（本地保留 %2 条） | 全时段平均偏移: %3 ms | 全时段最大偏移: %4 ms%5")
                                      .arg(sync_total_sample_count_)
-                                     .arg(sync_sample_records_.size())
+                                     .arg(sync_model_->record_count())
                                      .arg(mean_abs, 0, 'f', 2)
                                      .arg(sync_max_abs_ms_, 0, 'f', 2)
                                      .arg(trim_note));
 }
 
 void EventTimelineView::UpdateTimelineSummary() {
-    if (!timeline_summary_label_)
+    if (!timeline_summary_label_ || !timeline_model_)
         return;
 
+    const auto& records = timeline_model_->records();
     int video_count = 0;
     int audio_count = 0;
     int event_count = 0;
-    for (const auto& record : timeline_event_records_) {
+    for (const auto& record : records) {
         switch (record.category) {
         case model::TimelineEventCategory::VideoKeyframe:
             video_count++;
@@ -524,7 +568,7 @@ void EventTimelineView::UpdateTimelineSummary() {
 
     timeline_summary_label_->setText(
         tr("总数: %1 | 视频关键帧: %2 | 音频采样: %3 | 异常事件: %4%5")
-            .arg(timeline_event_records_.size())
+            .arg(records.size())
             .arg(video_count)
             .arg(audio_count)
             .arg(event_count)
@@ -532,7 +576,7 @@ void EventTimelineView::UpdateTimelineSummary() {
 }
 
 void EventTimelineView::OnExportEventCsv() {
-    if (analysis_event_records_.empty()) {
+    if (!event_model_ || event_model_->record_count() == 0) {
         QMessageBox::information(this, tr("提示"), tr("当前没有可导出的异常事件数据。"));
         return;
     }
@@ -542,18 +586,18 @@ void EventTimelineView::OnExportEventCsv() {
         QString("videoeye_events_%1.csv").arg(QDateTime::currentDateTime().toString("yyyyMMdd_HHmmss")),
         [this](QTextStream& out) {
             out << "index,severity,type,stream_index,timestamp_seconds,pts,summary,detail\n";
-            for (const auto& record : analysis_event_records_) {
+            for (const auto& record : event_model_->records()) {
                 out << record.index << ',' << '"' << SeverityDisplayName(record.severity) << '"' << ',' << '"'
                     << record.type << '"' << ',' << record.stream_index << ','
                     << QString::number(record.timestamp_seconds, 'f', 6) << ',' << record.pts << ',' << '"'
                     << record.summary << '"' << ',' << '"' << record.detail << '"' << '\n';
             }
         },
-        static_cast<int>(analysis_event_records_.size()));
+        static_cast<int>(event_model_->record_count()));
 }
 
 void EventTimelineView::OnExportSyncCsv() {
-    if (sync_sample_records_.empty()) {
+    if (!sync_model_ || sync_model_->record_count() == 0) {
         QMessageBox::information(this, tr("提示"), tr("当前没有可导出的同步分析数据。"));
         return;
     }
@@ -563,18 +607,18 @@ void EventTimelineView::OnExportSyncCsv() {
         QString("videoeye_sync_%1.csv").arg(QDateTime::currentDateTime().toString("yyyyMMdd_HHmmss")),
         [this](QTextStream& out) {
             out << "index,audio_timestamp_seconds,video_timestamp_seconds,diff_ms,anchor\n";
-            for (const auto& record : sync_sample_records_) {
+            for (const auto& record : sync_model_->records()) {
                 out << record.index << ',' << QString::number(record.audio_timestamp_seconds, 'f', 6) << ','
                     << QString::number(record.video_timestamp_seconds, 'f', 6) << ','
                     << QString::number(record.diff_ms, 'f', 3) << ',' << '"'
                     << (record.audio_anchor ? tr("音频") : tr("视频")) << '"' << '\n';
             }
         },
-        static_cast<int>(sync_sample_records_.size()));
+        static_cast<int>(sync_model_->record_count()));
 }
 
 void EventTimelineView::OnExportTimelineCsv() {
-    if (timeline_event_records_.empty()) {
+    if (!timeline_model_ || timeline_model_->record_count() == 0) {
         QMessageBox::information(this, tr("提示"), tr("当前没有可导出的时间轴数据。"));
         return;
     }
@@ -584,70 +628,35 @@ void EventTimelineView::OnExportTimelineCsv() {
         QString("videoeye_timeline_%1.csv").arg(QDateTime::currentDateTime().toString("yyyyMMdd_HHmmss")),
         [this](QTextStream& out) {
             out << "index,category,timestamp_seconds,label,detail\n";
-            for (const auto& record : timeline_event_records_) {
+            for (const auto& record : timeline_model_->records()) {
                 out << record.index << ',' << '"' << CategoryDisplayName(record.category) << '"' << ','
                     << QString::number(record.timestamp_seconds, 'f', 6) << ',' << '"' << record.label << '"' << ','
                     << '"' << record.detail << '"' << '\n';
             }
         },
-        static_cast<int>(timeline_event_records_.size()));
-}
-
-void EventTimelineView::AppendEventRowToTable(const AnalysisEventRecord& record) {
-    const int row = event_table_->rowCount();
-    event_table_->insertRow(row);
-    auto cell = [&](int col, const QString& text) { event_table_->setItem(row, col, new QTableWidgetItem(text)); };
-    cell(0, QString::number(record.index));
-    cell(1, SeverityDisplayName(record.severity));
-    cell(2, record.type);
-    cell(3, QString::number(record.stream_index));
-    cell(4, QString::number(record.timestamp_seconds, 'f', 6));
-    cell(5, QString::number(record.pts));
-    cell(6, record.summary);
-    cell(7, record.detail);
-}
-
-void EventTimelineView::AppendSyncRowToTable(const SyncSampleRecord& record) {
-    const int row = sync_table_->rowCount();
-    sync_table_->insertRow(row);
-    auto cell = [&](int col, const QString& text) { sync_table_->setItem(row, col, new QTableWidgetItem(text)); };
-    cell(0, QString::number(record.index));
-    cell(1, QString::number(record.audio_timestamp_seconds, 'f', 6));
-    cell(2, QString::number(record.video_timestamp_seconds, 'f', 6));
-    cell(3, QString::number(record.diff_ms, 'f', 3));
-    cell(4, record.audio_anchor ? tr("音频") : tr("视频"));
-}
-
-void EventTimelineView::AppendTimelineRowToTable(const TimelineEventRecord& record) {
-    const int row = timeline_table_->rowCount();
-    timeline_table_->insertRow(row);
-    auto cell = [&](int col, const QString& text) { timeline_table_->setItem(row, col, new QTableWidgetItem(text)); };
-    cell(0, QString::number(record.index));
-    cell(1, CategoryDisplayName(record.category));
-    cell(2, QString::number(record.timestamp_seconds, 'f', 6));
-    cell(3, record.label);
-    cell(4, record.detail);
+        static_cast<int>(timeline_model_->record_count()));
 }
 
 void EventTimelineView::UpdateSyncChart() {
-    if (!sync_series_ || !sync_axis_x_ || !sync_axis_y_) {
+    if (!sync_series_ || !sync_axis_x_ || !sync_axis_y_ || !sync_model_) {
         return;
     }
 
+    const auto& records = sync_model_->records();
     sync_series_->Clear();
     sync_chart_values_.clear();
-    const int start = std::max(0, static_cast<int>(sync_sample_records_.size()) - kMaxRecentChartItems);
+    const int start = std::max(0, static_cast<int>(records.size()) - kMaxRecentChartItems);
     {
         SeriesBatch batch(sync_series_);
-        for (int i = start; i < static_cast<int>(sync_sample_records_.size()); ++i) {
-            const qreal diff = static_cast<qreal>(sync_sample_records_[i].diff_ms);
-            batch.Add(sync_sample_records_[i].index, diff);
+        for (int i = start; i < static_cast<int>(records.size()); ++i) {
+            const qreal diff = static_cast<qreal>(records[i].diff_ms);
+            batch.Add(records[i].index, diff);
             sync_chart_values_.push_back(diff);
         }
     }
 
-    const int x_min = sync_sample_records_.empty() ? 0 : sync_sample_records_[start].index;
-    const int x_max = sync_sample_records_.empty() ? 1 : sync_sample_records_.back().index;
+    const int x_min = records.empty() ? 0 : records[start].index;
+    const int x_max = records.empty() ? 1 : records.back().index;
     sync_axis_x_->SetRange(x_min, std::max(x_min + 1, x_max));
 
     qreal max_abs = 1.0;
@@ -659,29 +668,30 @@ void EventTimelineView::UpdateSyncChart() {
 
 void EventTimelineView::UpdateTimelineChart() {
     if (!timeline_video_series_ || !timeline_audio_series_ || !timeline_event_series_ || !timeline_axis_x_ ||
-        !timeline_axis_y_) {
+        !timeline_axis_y_ || !timeline_model_) {
         return;
     }
 
+    const auto& records = timeline_model_->records();
     timeline_video_series_->Clear();
     timeline_audio_series_->Clear();
     timeline_event_series_->Clear();
 
-    if (timeline_event_records_.empty()) {
+    if (records.empty()) {
         timeline_axis_x_->SetRange(0.0, 1.0);
         timeline_axis_y_->SetRange(0.5, 3.5);
         return;
     }
 
-    const int start = std::max(0, static_cast<int>(timeline_event_records_.size()) - kMaxRecentChartItems);
-    double min_ts = timeline_event_records_[start].timestamp_seconds;
-    double max_ts = timeline_event_records_[start].timestamp_seconds;
+    const int start = std::max(0, static_cast<int>(records.size()) - kMaxRecentChartItems);
+    double min_ts = records[start].timestamp_seconds;
+    double max_ts = records[start].timestamp_seconds;
     {
         SeriesBatch video_batch(timeline_video_series_);
         SeriesBatch audio_batch(timeline_audio_series_);
         SeriesBatch event_batch(timeline_event_series_);
-        for (int i = start; i < static_cast<int>(timeline_event_records_.size()); ++i) {
-            const auto& record = timeline_event_records_[i];
+        for (int i = start; i < static_cast<int>(records.size()); ++i) {
+            const auto& record = records[i];
             switch (record.category) {
             case model::TimelineEventCategory::VideoKeyframe:
                 video_batch.Add(record.timestamp_seconds, 3.0);
@@ -706,44 +716,48 @@ void EventTimelineView::UpdateTimelineChart() {
 }
 
 void EventTimelineView::FlushPendingEventTableUpdates() {
-    if (!event_table_)
+    if (!event_table_ || !event_model_)
         return;
     // 跟随策略与帧表/包表一致：只有用户本来就停在底部时才继续跟随，
     // 往上翻看历史时把控制权交还给用户，不再每 120ms 拽回底部。
     const bool pinned = IsTablePinnedToBottom(event_table_);
-    event_table_->setUpdatesEnabled(false);
-    for (size_t i = event_table_synced_record_count_; i < analysis_event_records_.size(); ++i) {
-        AppendEventRowToTable(analysis_event_records_[i]);
+    if (!pending_event_records_.empty()) {
+        event_model_->AppendRecords(std::move(pending_event_records_));
+        pending_event_records_.clear();
     }
-    event_table_->setUpdatesEnabled(true);
-    event_table_synced_record_count_ = analysis_event_records_.size();
+    // 超限淘汰最早的：模型自己维护记录，裁剪走 beginRemoveRows（O(可见行数)）。
+    const std::size_t count = event_model_->record_count();
+    if (count > kMaxEventRecords)
+        event_model_->TrimFront(count - kMaxEventRecords);
     FollowTableBottom(event_table_, pinned);
 }
 
 void EventTimelineView::FlushPendingSyncTableUpdates() {
-    if (!sync_table_)
+    if (!sync_table_ || !sync_model_)
         return;
     const bool pinned = IsTablePinnedToBottom(sync_table_);
-    sync_table_->setUpdatesEnabled(false);
-    for (size_t i = sync_table_synced_record_count_; i < sync_sample_records_.size(); ++i) {
-        AppendSyncRowToTable(sync_sample_records_[i]);
+    if (!pending_sync_records_.empty()) {
+        sync_model_->AppendRecords(std::move(pending_sync_records_));
+        pending_sync_records_.clear();
     }
-    sync_table_->setUpdatesEnabled(true);
-    sync_table_synced_record_count_ = sync_sample_records_.size();
+    const std::size_t count = sync_model_->record_count();
+    if (count > kMaxSyncRecords)
+        sync_model_->TrimFront(count - kMaxSyncRecords);
     UpdateSyncChart();
     FollowTableBottom(sync_table_, pinned);
 }
 
 void EventTimelineView::FlushPendingTimelineTableUpdates() {
-    if (!timeline_table_)
+    if (!timeline_table_ || !timeline_model_)
         return;
     const bool pinned = IsTablePinnedToBottom(timeline_table_);
-    timeline_table_->setUpdatesEnabled(false);
-    for (size_t i = timeline_table_synced_record_count_; i < timeline_event_records_.size(); ++i) {
-        AppendTimelineRowToTable(timeline_event_records_[i]);
+    if (!pending_timeline_records_.empty()) {
+        timeline_model_->AppendRecords(std::move(pending_timeline_records_));
+        pending_timeline_records_.clear();
     }
-    timeline_table_->setUpdatesEnabled(true);
-    timeline_table_synced_record_count_ = timeline_event_records_.size();
+    const std::size_t count = timeline_model_->record_count();
+    if (count > kMaxTimelineRecords)
+        timeline_model_->TrimFront(count - kMaxTimelineRecords);
     UpdateTimelineChart();
     FollowTableBottom(timeline_table_, pinned);
 }

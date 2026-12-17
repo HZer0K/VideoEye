@@ -5,7 +5,7 @@
 #include <QPushButton>
 #include <QString>
 #include <QTabWidget>
-#include <QTableWidget>
+#include <QTableView>
 #include <QWidget>
 #include <deque>
 #include <functional>
@@ -15,6 +15,7 @@
 #include "core/domain/model/SyncSample.h"
 #include "core/domain/model/TimelineEvent.h"
 #include "ui/analysis_panel/AggregateFeatureToggle.h"
+#include "ui/analysis_panel/RecordTableModel.h"
 #include "ui/charts/MetricChartWidget.h"
 
 namespace videoeye {
@@ -118,10 +119,6 @@ private:
     void OnExportSyncCsv();
     void OnExportTimelineCsv();
 
-    void AppendEventRowToTable(const AnalysisEventRecord& record);
-    void AppendSyncRowToTable(const SyncSampleRecord& record);
-    void AppendTimelineRowToTable(const TimelineEventRecord& record);
-
     void UpdateSyncChart();
     void UpdateTimelineChart();
 
@@ -139,19 +136,23 @@ private:
     QWidget* sync_tab_ = nullptr;
     QWidget* timeline_tab_ = nullptr;
 
-    // 事件页控件
+    // 事件页控件：表是 QTableView + RecordTableModel（记录住在模型里，单元格文本
+    // 由 data() 现算），不再为每条记录乘上 8 个 QTableWidgetItem。
     QLabel* event_summary_label_ = nullptr;
-    QTableWidget* event_table_ = nullptr;
+    QTableView* event_table_ = nullptr;
+    RecordTableModel<AnalysisEventRecord>* event_model_ = nullptr;
 
     // 同步页控件
     QLabel* sync_summary_label_ = nullptr;
     MetricChartWidget* sync_chart_ = nullptr;
-    QTableWidget* sync_table_ = nullptr;
+    QTableView* sync_table_ = nullptr;
+    RecordTableModel<SyncSampleRecord>* sync_model_ = nullptr;
 
     // 时间轴页控件
     QLabel* timeline_summary_label_ = nullptr;
     MetricChartWidget* timeline_chart_ = nullptr;
-    QTableWidget* timeline_table_ = nullptr;
+    QTableView* timeline_table_ = nullptr;
+    RecordTableModel<TimelineEventRecord>* timeline_model_ = nullptr;
 
     // 三个"启用分析"勾选框已收敛成页头一个聚合开关。必须留成员：
     // SetFeatureHooks 注入钩子后要拿它把真实开关状态回写到界面，否则界面与实际
@@ -168,24 +169,22 @@ private:
     ChartAxis* timeline_axis_x_ = nullptr;
     ChartAxis* timeline_axis_y_ = nullptr;
 
-    // 数据记录
-    std::vector<AnalysisEventRecord> analysis_event_records_;
-    std::vector<SyncSampleRecord> sync_sample_records_;
-    std::vector<TimelineEventRecord> timeline_event_records_;
+    // 待提交记录：Append* 只入队并置脏，FlushPendingUiUpdates 时一次性交给模型
+    // （一次 rowsInserted 通知一批，不再逐条 insertRow）。
+    std::vector<AnalysisEventRecord> pending_event_records_;
+    std::vector<SyncSampleRecord> pending_sync_records_;
+    std::vector<TimelineEventRecord> pending_timeline_records_;
 
-    // 脏标记与同步计数（事件）
+    // 脏标记（事件）
     bool event_table_dirty_ = false;
     bool event_summary_dirty_ = false;
-    size_t event_table_synced_record_count_ = 0;
     // 同步
     bool sync_table_dirty_ = false;
     bool sync_summary_dirty_ = false;
-    size_t sync_table_synced_record_count_ = 0;
     std::deque<qreal> sync_chart_values_;
     // 时间轴
     bool timeline_table_dirty_ = false;
     bool timeline_summary_dirty_ = false;
-    size_t timeline_table_synced_record_count_ = 0;
 
     // 列表被上限裁剪的标记：摘要里明示"仅保留最近 N 条"，否则会被误读成分析漏了数据。
     bool event_records_trimmed_ = false;

@@ -19,7 +19,7 @@
 #include <QPushButton>
 #include <QString>
 #include <QTabWidget>
-#include <QTableWidget>
+#include <QTableView>
 
 #include "core/domain/model/TimelineEvent.h"
 #include "ui/analysis_panel/EventTimelineView.h"
@@ -56,8 +56,18 @@ QWidget* FindTabPage(EventTimelineView& view, const QString& title) {
     return nullptr;
 }
 
-QTableWidget* TableInPage(QWidget* page) {
-    return page ? page->findChild<QTableWidget*>() : nullptr;
+// 表已从 QTableWidget 换成 QTableView + RecordTableModel（三张表各 5000 条上限），
+// 读单元格一律走 model() 而不是 item() —— QTableView 本身不存数据。
+QTableView* TableInPage(QWidget* page) {
+    return page ? page->findChild<QTableView*>() : nullptr;
+}
+
+int RowCount(QTableView* table) {
+    return table != nullptr && table->model() != nullptr ? table->model()->rowCount() : 0;
+}
+
+QString Cell(QTableView* table, int row, int column) {
+    return table->model()->index(row, column).data(Qt::DisplayRole).toString();
 }
 
 QLabel* SummaryInPage(QWidget* page, const QString& prefix) {
@@ -221,12 +231,12 @@ TEST(EventTimelineViewTimelineCategory, EnumCategoriesDriveTableAndSummary) {
     ASSERT_TRUE(timeline_page != nullptr) << "找不到「统一时间轴」子页";
 
     // 表格：类别列按枚举映射成显示文本
-    auto* table = timeline_page->findChild<QTableWidget*>();
+    auto* table = timeline_page->findChild<QTableView*>();
     ASSERT_TRUE(table != nullptr);
-    ASSERT_EQ(table->rowCount(), 3);
-    EXPECT_EQ(table->item(0, 1)->text(), QStringLiteral("视频关键帧"));
-    EXPECT_EQ(table->item(1, 1)->text(), QStringLiteral("音频采样"));
-    EXPECT_EQ(table->item(2, 1)->text(), QStringLiteral("事件"));
+    ASSERT_EQ(RowCount(table), 3);
+    EXPECT_EQ(Cell(table, 0, 1), QStringLiteral("视频关键帧"));
+    EXPECT_EQ(Cell(table, 1, 1), QStringLiteral("音频采样"));
+    EXPECT_EQ(Cell(table, 2, 1), QStringLiteral("事件"));
 
     // 摘要：按枚举分组计数，与表格显示文本解耦
     QLabel* summary = nullptr;
@@ -265,9 +275,9 @@ TEST(EventTimelineViewReset, ResetClearsListsEvenWhenFeaturesAreOff) {
     view.AppendSyncSample(MakeSyncSample(0, 5.0));
     view.AppendTimelineEvent(MakeTimelineEvent(0));
     view.FlushPendingUiUpdates();
-    ASSERT_EQ(TableInPage(event_page)->rowCount(), 1);
-    ASSERT_EQ(TableInPage(sync_page)->rowCount(), 1);
-    ASSERT_EQ(TableInPage(timeline_page)->rowCount(), 1);
+    ASSERT_EQ(RowCount(TableInPage(event_page)), 1);
+    ASSERT_EQ(RowCount(TableInPage(sync_page)), 1);
+    ASSERT_EQ(RowCount(TableInPage(timeline_page)), 1);
 
     // 关闭开关后换媒体：Reset 必须照常清空。
     states[0] = states[1] = states[2] = false;
@@ -275,9 +285,9 @@ TEST(EventTimelineViewReset, ResetClearsListsEvenWhenFeaturesAreOff) {
     view.ResetSyncSampleList();
     view.ResetTimelineEventList();
     view.FlushPendingUiUpdates();
-    EXPECT_EQ(TableInPage(event_page)->rowCount(), 0) << "关开关时换文件，旧事件仍残留在表里";
-    EXPECT_EQ(TableInPage(sync_page)->rowCount(), 0);
-    EXPECT_EQ(TableInPage(timeline_page)->rowCount(), 0);
+    EXPECT_EQ(RowCount(TableInPage(event_page)), 0) << "关开关时换文件，旧事件仍残留在表里";
+    EXPECT_EQ(RowCount(TableInPage(sync_page)), 0);
+    EXPECT_EQ(RowCount(TableInPage(timeline_page)), 0);
     EXPECT_TRUE(
         SummaryInPage(event_page, QStringLiteral("总事件数"))->text().startsWith(QStringLiteral("总事件数: 0")));
     EXPECT_TRUE(SummaryInPage(sync_page, QStringLiteral("样本数"))->text().startsWith(QStringLiteral("样本数: 0")));
@@ -288,9 +298,9 @@ TEST(EventTimelineViewReset, ResetClearsListsEvenWhenFeaturesAreOff) {
     view.AppendSyncSample(MakeSyncSample(7, 1.0));
     view.AppendTimelineEvent(MakeTimelineEvent(7));
     view.FlushPendingUiUpdates();
-    EXPECT_EQ(TableInPage(event_page)->rowCount(), 0);
-    EXPECT_EQ(TableInPage(sync_page)->rowCount(), 0);
-    EXPECT_EQ(TableInPage(timeline_page)->rowCount(), 0);
+    EXPECT_EQ(RowCount(TableInPage(event_page)), 0);
+    EXPECT_EQ(RowCount(TableInPage(sync_page)), 0);
+    EXPECT_EQ(RowCount(TableInPage(timeline_page)), 0);
 
     // 重新开启后采集 B：序号从 7 开始，不能和 A 的旧行拼在一起。
     states[0] = states[1] = states[2] = true;
@@ -298,18 +308,21 @@ TEST(EventTimelineViewReset, ResetClearsListsEvenWhenFeaturesAreOff) {
     view.AppendSyncSample(MakeSyncSample(7, 1.0));
     view.AppendTimelineEvent(MakeTimelineEvent(7));
     view.FlushPendingUiUpdates();
-    ASSERT_EQ(TableInPage(event_page)->rowCount(), 1);
-    ASSERT_EQ(TableInPage(sync_page)->rowCount(), 1);
-    ASSERT_EQ(TableInPage(timeline_page)->rowCount(), 1);
-    EXPECT_EQ(TableInPage(event_page)->item(0, 0)->text(), QStringLiteral("7"));
-    EXPECT_EQ(TableInPage(sync_page)->item(0, 0)->text(), QStringLiteral("7"));
-    EXPECT_EQ(TableInPage(timeline_page)->item(0, 0)->text(), QStringLiteral("7"));
+    ASSERT_EQ(RowCount(TableInPage(event_page)), 1);
+    ASSERT_EQ(RowCount(TableInPage(sync_page)), 1);
+    ASSERT_EQ(RowCount(TableInPage(timeline_page)), 1);
+    EXPECT_EQ(Cell(TableInPage(event_page), 0, 0), QStringLiteral("7"));
+    EXPECT_EQ(Cell(TableInPage(sync_page), 0, 0), QStringLiteral("7"));
+    EXPECT_EQ(Cell(TableInPage(timeline_page), 0, 0), QStringLiteral("7"));
 }
 
 // 到达本地保留上限后只增量移除最旧的行；摘要按"全时段"统计并提示截断。
 //
-// 回归 1：TrimRecords 到上限后每次 Append 都 setRowCount(0)，下一次刷新重填
-// 5000 行 —— 同步样本约 70 条/秒，长视频里会持续整表重建。
+// 到达本地保留上限后只增量移除最旧的行；摘要按"全时段"统计并提示截断。
+//
+// 回归 1：裁剪到上限时整表重建（setRowCount(0) + 重填 5000 行）——
+// 同步样本约 70 条/秒，长视频里会持续整表重建。现在记录住在模型里，
+// Flush 时一次 rowsInserted + TrimFront（beginRemoveRows）。
 // 回归 2：摘要只遍历本地窗口，"平均/最大偏移"会静默退化成"最近一分钟"。
 TEST(EventTimelineViewTrim, IncrementalTrimKeepsAllTimeSyncStats) {
     EnsureApp();
@@ -318,7 +331,7 @@ TEST(EventTimelineViewTrim, IncrementalTrimKeepsAllTimeSyncStats) {
     EventTimelineView view;
     view.SetFeatureHooks([&all_on](int feature) { return all_on[feature]; }, [](int, bool) {});
 
-    // 先灌满窗口并刷新一次，让表格行数与记录同步（之后才会真正走到增量 removeRow）。
+    // 先灌满窗口并刷新一次，让模型行数与记录一致。
     for (int i = 0; i < 5000; ++i) {
         view.AppendSyncSample(MakeSyncSample(i, i == 0 ? 500.0 : 0.0));
     }
@@ -326,19 +339,18 @@ TEST(EventTimelineViewTrim, IncrementalTrimKeepsAllTimeSyncStats) {
 
     QWidget* sync_page = FindTabPage(view, QStringLiteral("同步分析"));
     ASSERT_TRUE(sync_page != nullptr);
-    QTableWidget* table = TableInPage(sync_page);
+    QTableView* table = TableInPage(sync_page);
     ASSERT_TRUE(table != nullptr);
-    ASSERT_EQ(table->rowCount(), 5000);
+    ASSERT_EQ(RowCount(table), 5000);
 
-    // 再追加两条：最旧的两条（含 500ms 大偏移）被增量移出本地窗口。
+    // 再追加两条：只入队，提交前不落表（本地窗口始终不超过上限）。
     view.AppendSyncSample(MakeSyncSample(5000, 0.0));
     view.AppendSyncSample(MakeSyncSample(5001, 0.0));
-    EXPECT_EQ(table->rowCount(), 4998) << "裁剪应当立即从表头逐行移除旧行，而不是清空整表";
+    EXPECT_EQ(RowCount(table), 5000) << "增量提交前不落表，行数不应超过本地上限";
     view.FlushPendingUiUpdates();
 
-    EXPECT_EQ(table->rowCount(), 5000) << "本地保留窗口应固定在上限";
-    ASSERT_TRUE(table->item(0, 0) != nullptr);
-    EXPECT_EQ(table->item(0, 0)->text(), QStringLiteral("2")) << "表头应是第 3 条记录，行与记录不能错位";
+    EXPECT_EQ(RowCount(table), 5000) << "本地保留窗口应固定在上限（Flush 时增量裁剪，不整表重建）";
+    EXPECT_EQ(Cell(table, 0, 0), QStringLiteral("2")) << "表头应是第 3 条记录，行与记录不能错位";
 
     QLabel* summary = SummaryInPage(sync_page, QStringLiteral("样本数"));
     ASSERT_TRUE(summary != nullptr);
@@ -359,20 +371,20 @@ TEST(EventTimelineViewInteraction, SeverityColumnAndDoubleClickSeek) {
 
     QWidget* event_page = FindTabPage(view, QStringLiteral("异常事件"));
     ASSERT_TRUE(event_page != nullptr);
-    QTableWidget* table = TableInPage(event_page);
+    QTableView* table = TableInPage(event_page);
     ASSERT_TRUE(table != nullptr);
 
     // MakeEvent(3) 的时间戳为 3.0，级别为 Error。
     view.AppendAnalysisEvent(MakeEvent(3));
     view.FlushPendingUiUpdates();
-    ASSERT_EQ(table->rowCount(), 1);
-    EXPECT_EQ(table->item(0, 1)->text(), QStringLiteral("错误")) << "级别列应由枚举映射成显示文本";
+    ASSERT_EQ(RowCount(table), 1);
+    EXPECT_EQ(Cell(table, 0, 1), QStringLiteral("错误")) << "级别列应由枚举映射成显示文本";
 
     double seek_seconds = -1.0;
     QObject::connect(&view, &EventTimelineView::SeekRequested,
                      [&seek_seconds](double seconds) { seek_seconds = seconds; });
     // 信号在 Qt5+ 是 public 函数，直接触发等价于用户双击该行。
-    table->cellDoubleClicked(0, 1);
+    table->doubleClicked(table->model()->index(0, 1));
     EXPECT_DOUBLE_EQ(seek_seconds, 3.0) << "双击应跳到该事件的时间戳";
 }
 
@@ -405,7 +417,7 @@ TEST(EventTimelineViewInteraction, HeaderClearButtonClearsAllThreeLists) {
     ASSERT_TRUE(event_page != nullptr);
     ASSERT_TRUE(sync_page != nullptr);
     ASSERT_TRUE(timeline_page != nullptr);
-    EXPECT_EQ(TableInPage(event_page)->rowCount(), 0);
-    EXPECT_EQ(TableInPage(sync_page)->rowCount(), 0);
-    EXPECT_EQ(TableInPage(timeline_page)->rowCount(), 0);
+    EXPECT_EQ(RowCount(TableInPage(event_page)), 0);
+    EXPECT_EQ(RowCount(TableInPage(sync_page)), 0);
+    EXPECT_EQ(RowCount(TableInPage(timeline_page)), 0);
 }
