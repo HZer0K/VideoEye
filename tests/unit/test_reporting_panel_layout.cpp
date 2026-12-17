@@ -23,17 +23,20 @@
 //
 // 覆盖守护：面板不是 QTabWidget 分包的，逐 tab 这一趟在这儿基本白跑（tab 数为 0）。
 // 更要紧的是**别照搬分析页那条"喂数据后可见控件必须变多"** —— 这一页量出来两轮都是
-// 52 个（表格行是 item 不是 QWidget，铺行不产出控件），照搬就是写个恒假断言。
+// 52 个（表格行是模型里的行，不是 QWidget，铺行不产出控件），照搬就是写个恒假断言。
 // 所以这里改成用"行真的画出来了"来钉 AppendResult 链路（见用例末尾）。
 
 #include <gtest/gtest.h>
 
+#include <QAbstractItemModel>
 #include <QApplication>
 #include <QCheckBox>
 #include <QDoubleSpinBox>
+#include <QModelIndex>
 #include <QPushButton>
 #include <QSettings>
 #include <QSize>
+#include <QTableView>
 #include <QTableWidget>
 #include <QTemporaryDir>
 #include <QWidget>
@@ -96,7 +99,7 @@ BatchQcItemResult MakeItem(const std::string& path, BatchItemStatus status) {
         break;
     case BatchItemStatus::Failed:
         // 刻意写长：详情标签是 wordWrap 的，长错误会把标签撑到多行，这才是"有数据"这一轮
-        // 相对空态真正的几何差异（表格行是 item 不是 QWidget，铺行不增加任何可见控件）。
+        // 相对空态真正的几何差异（表格行是模型里的行，不是 QWidget，铺行不增加可见控件）。
         item.error = "avformat_open_input 失败：Invalid data found when processing input"
                      "（容器魔数与扩展名不符，moov 缺失，且文件末尾 2 MB 全是零填充 —— "
                      "怀疑拷贝过程中断；建议原盘复核，不要直接判定为编码器问题）";
@@ -110,6 +113,22 @@ BatchQcItemResult MakeItem(const std::string& path, BatchItemStatus status) {
         break;
     }
     return item;
+}
+
+// 批量结果表：迁到 model/view 之后视图是 QTableView + 代理模型，没有列头标签可查。
+// 按「10 列 + 首列表头是文件」认表 —— 本组件只有这一张多列表，且列顺序本身是行为契约。
+QTableView* FindBatchTable(BatchScanView* view) {
+    if (!view)
+        return nullptr;
+    const QList<QTableView*> tables = view->findChildren<QTableView*>();
+    for (QTableView* table : tables) {
+        const QAbstractItemModel* model = table->model();
+        if (model && model->columnCount() == 10 &&
+            model->headerData(0, Qt::Horizontal).toString() == QStringLiteral("文件")) {
+            return table;
+        }
+    }
+    return nullptr;
 }
 
 // 走 RunBatch 完成回调那四个入口，把"扫描完成"这一屏排出来。
@@ -127,7 +146,7 @@ BatchScanView* FeedBatchResults(ReportingPanel* panel) {
     batch->SetSummaryText("完成 3/3：通过 1，失败 1，超时 1");
     // 选中一行：详情区出多行文本、「打开报告文件」跟着启用。
     batch->SetBusy(false);
-    if (auto* table = batch->findChild<QTableWidget*>()) {
+    if (QTableView* table = FindBatchTable(batch)) {
         table->selectRow(0);
     }
     return batch;
@@ -167,9 +186,9 @@ TEST(ReportingPanelLayout, EmptyAndScannedStatesKeepControlsInsideLayouts) {
         QApplication::processEvents();
     ASSERT_NE(batch, nullptr) << "面板里找不到批量扫描视图 —— 依赖拆分可能改名了";
 
-    // 第二轮只看几何（findings），**不看数量**：批量结果是 QTableWidget 的行，行是 item
-    // 不是 QWidget，铺进去不增加任何可见控件（实测两轮都是 52 个）。这一轮真正的几何
-    // 差异来自详情标签 —— 长错误文本把它撑成多行，才会挤到下面的摘要框。
+    // 第二轮只看几何（findings），**不看数量**：批量结果是模型里的行，行不是 QWidget，
+    // 铺进去不增加任何可见控件（实测两轮都是 52 个）。这一轮真正的几何差异来自详情标签
+    // —— 长错误文本把它撑成多行，才会挤到下面的摘要框。
     std::vector<std::string> data_findings;
     ScanPanel(panel.get(), "报告页(有结果)", data_findings);
     for (const std::string& finding : data_findings)
@@ -185,18 +204,21 @@ TEST(ReportingPanelLayout, EmptyAndScannedStatesKeepControlsInsideLayouts) {
     // ❗ 这里**没有**"喂数据后可见控件必须变多"那条断言，是量过之后刻意不加的：
     // 两轮都是 52 个，写上去等于写了个恒假的检查 —— 看起来在守、其实什么都没守。
     // 换成用视图自己的渲染结果来判"数据真的进来了"：三行都画出来了
-    // （visualItemRect 对隐藏行返回空矩形，所以懒渲染 / 只建首行会被这里抓住）。
-    auto* table = batch->findChild<QTableWidget*>();
+    // （visualRect 对没画出来的行返回空矩形，所以懒渲染 / 只建首行会被这里抓住）。
+    // 迁到 model/view 后筛选是"行干脆不在代理模型里"，所以行数断言直接就是可见行数，
+    // 不再有"行在表里但被 setRowHidden 藏起来"这种中间态。
+    QTableView* table = FindBatchTable(batch);
     ASSERT_NE(table, nullptr) << "批量视图里找不到结果表";
+    ASSERT_NE(table->model(), nullptr) << "结果表没挂上模型";
     EXPECT_EQ(static_cast<int>(batch->Results().size()), kFedRows) << "结果没进视图模型";
-    EXPECT_EQ(table->rowCount(), kFedRows) << "结果没铺进表格";
-    for (int row = 0; row < table->rowCount(); ++row) {
-        QTableWidgetItem* item = table->item(row, 0);
-        ASSERT_NE(item, nullptr) << "第 " << row << " 行没有单元格";
-        EXPECT_FALSE(table->visualItemRect(item).isEmpty())
+    EXPECT_EQ(table->model()->rowCount(), kFedRows) << "结果没铺进表格";
+    for (int row = 0; row < table->model()->rowCount(); ++row) {
+        const QModelIndex first = table->model()->index(row, 0);
+        ASSERT_TRUE(first.isValid()) << "第 " << row << " 行没有单元格";
+        EXPECT_FALSE(table->visualRect(first).isEmpty())
             << "第 " << row
             << " 行没被画出来（空矩形）—— AppendResult 只写了模型没更新视图，"
-               "或该行被误判成隐藏。若是筛选口径有意改了，请同步本用例。";
+               "或该行被筛选谓词误判成不可见。若是筛选口径有意改了，请同步本用例。";
     }
 }
 
@@ -306,14 +328,16 @@ TEST(ReportingPanelLayout, BatchCompareButtonOnlyEnabledForSucceededRows) {
     }
     ASSERT_NE(compare, nullptr);
 
-    auto* table = view.findChild<QTableWidget*>();
+    QTableView* table = FindBatchTable(&view);
     ASSERT_NE(table, nullptr);
+    ASSERT_NE(table->model(), nullptr);
 
-    // SetBusy(false) 会打开排序，行序不再等于追加顺序；按结果索引定位行。
-    auto select_result = [table](int index) -> bool {
-        for (int row = 0; row < table->rowCount(); ++row) {
-            QTableWidgetItem* item = table->item(row, 0);
-            if (item && item->data(Qt::UserRole).toInt() == index) {
+    // SetBusy(false) 会打开排序，行序不再等于追加顺序；按结果的文件路径定位行
+    // （迁到 model/view 之后第 0 列不再挂 UserRole 下标，路径本身就是行的身份）。
+    auto select_result = [&view, table](int index) -> bool {
+        const QString path = QString::fromStdString(view.Results()[static_cast<std::size_t>(index)].path);
+        for (int row = 0; row < table->model()->rowCount(); ++row) {
+            if (table->model()->index(row, 0).data().toString() == path) {
                 table->selectRow(row);
                 return true;
             }

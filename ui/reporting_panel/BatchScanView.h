@@ -20,10 +20,13 @@
 #include <QLineEdit>
 #include <QProgressBar>
 #include <QPushButton>
+#include <QSortFilterProxyModel>
 #include <QSpinBox>
-#include <QTableWidget>
+#include <QTableView>
 
 #include "core/qc/BatchQcRunner.h"
+#include "ui/analysis_panel/RecordTableModel.h"
+#include "ui/reporting_panel/batch_result_model.h"
 
 namespace videoeye {
 namespace ui {
@@ -99,8 +102,16 @@ private slots:
     void OnOpenOutputDirectory();
 
 private:
+    // 结果表的一行：十列取值按值存（文本/数值在追加时就定了），外加原始结果下标 ——
+    // 排序与筛选之后仍能对回 batch_results_（旧实现是把这个下标塞进第 0 列的 UserRole）。
+    struct BatchRow {
+        BatchRowCells cells;
+        int result_index = -1;
+    };
+
     void SetupUi();
     bool RowVisible(const qc::BatchQcItemResult& item) const;
+    bool RowVisibleAt(int result_index) const;
     void ReapplyFilter();
     void ShowDetail(int result_index);
     // 是否存在可重跑的条目（失败 / 超时 / 导出失败 / 被取消）。
@@ -123,7 +134,11 @@ private:
     // 批量表格筛选: 状态 / 严重度两个口径（itemData 见 batch_filter.h 的常量）
     QComboBox* batch_status_filter_ = nullptr;
     QComboBox* batch_severity_filter_ = nullptr;
-    QTableWidget* batch_table_ = nullptr;
+    // 结果表走 model/view：单元格文本在 data() 里现算，几百上千行不再意味着
+    // 「行数 × 10」个 QTableWidgetItem；筛选交给模型的可见行集合，排序交给代理。
+    QTableView* batch_table_ = nullptr;
+    RecordTableModel<BatchRow>* batch_model_ = nullptr;
+    QSortFilterProxyModel* batch_proxy_ = nullptr;
     // 选中行详情: 表格十列装不下失败原因/问题清单，选中后在这里展开
     QLabel* batch_detail_ = nullptr;
     QPushButton* open_report_button_ = nullptr;

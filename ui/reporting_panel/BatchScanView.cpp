@@ -1,6 +1,9 @@
 #include "ui/reporting_panel/BatchScanView.h"
 
 #include <algorithm>
+#include <functional>
+#include <utility>
+#include <vector>
 
 #include <QDesktopServices>
 #include <QFileDialog>
@@ -8,10 +11,11 @@
 #include <QGroupBox>
 #include <QHBoxLayout>
 #include <QHeaderView>
-#include <QLocale>
+#include <QItemSelectionModel>
 #include <QMessageBox>
 #include <QSettings>
-#include <QStringList>
+#include <QSortFilterProxyModel>
+#include <QStyleOptionViewItem>
 #include <QStyledItemDelegate>
 #include <QUrl>
 #include <QVBoxLayout>
@@ -22,12 +26,6 @@
 namespace videoeye {
 namespace ui {
 namespace {
-
-QStringList BatchTableHeaders() {
-    return QStringList() << QObject::tr("文件") << QObject::tr("状态") << QObject::tr("评分") << QObject::tr("结论")
-                         << QObject::tr("致命") << QObject::tr("错误") << QObject::tr("警告") << QObject::tr("提示")
-                         << QObject::tr("耗时(ms)") << QObject::tr("输出");
-}
 
 std::vector<std::string> ParseExtensionList(const QString& text) {
     std::vector<std::string> extensions;
@@ -48,53 +46,45 @@ std::vector<std::string> ParseExtensionList(const QString& text) {
     return extensions;
 }
 
-// 把一行十个格子铺进表格。数值列原样存进 Qt::DisplayRole（double / int），
-// 显示格式由列委托负责 —— 存成字符串会让排序变成字典序（见 batch_result_model.h）。
-// 第一列带 batch_results_ 下标：排序（sortItems 会移动 item 对象，数据跟着走）
-// 与筛选（只切可见性）之后仍能对回原始结果。
-void ApplyBatchRow(QTableWidget* table, int row, const BatchRowCells& cells, int result_index) {
-    if (!table)
-        return;
-    QTableWidgetItem* path_item = new QTableWidgetItem(cells.path);
-    path_item->setData(Qt::UserRole, result_index);
-    table->setItem(row, 0, path_item);
-    table->setItem(row, 1, new QTableWidgetItem(cells.status));
-
-    auto numeric_item = [](auto value) {
-        auto* item = new QTableWidgetItem;
-        item->setData(Qt::DisplayRole, QVariant::fromValue(value));
-        item->setTextAlignment(Qt::AlignRight | Qt::AlignVCenter);
-        return item;
-    };
-    table->setItem(row, 2, numeric_item(cells.score));
-    table->setItem(row, 3, new QTableWidgetItem(cells.verdict));
-    table->setItem(row, 4, numeric_item(cells.critical));
-    table->setItem(row, 5, numeric_item(cells.error_count));
-    table->setItem(row, 6, numeric_item(cells.warning));
-    table->setItem(row, 7, numeric_item(cells.info));
-    table->setItem(row, 8, numeric_item(cells.elapsed_ms));
-    table->setItem(row, 9, new QTableWidgetItem(cells.output_path));
-}
-
-// 数值列的显示格式委托。
+// 数值列（评分/四个计数/耗时）的内容右对齐。
 //
-// 评分/耗时以 double 存在 Qt::DisplayRole，排序时 QTableWidgetItem::operator<
-// 走 QVariant 数值比较（否则 "10" 会排在 "9" 前面）；显示再格式化成固定小数位。
-// displayText 拿不到列号，所以一列一个委托实例（评分 1 位、耗时取整）。
-class DoubleFormatDelegate : public QStyledItemDelegate {
+// 文本在模型里已经是格式化好的字符串（见 SetupUi 的列定义），所以这里不碰显示
+// 文本、只改对齐 —— 旧实现是靠 QTableWidgetItem::setTextAlignment 逐格设的。
+class NumericAlignDelegate : public QStyledItemDelegate {
 public:
-    DoubleFormatDelegate(int decimals, QObject* parent = nullptr) : QStyledItemDelegate(parent), decimals_(decimals) {
+    explicit NumericAlignDelegate(QObject* parent = nullptr) : QStyledItemDelegate(parent) {
     }
 
-    QString displayText(const QVariant& value, const QLocale& locale) const override {
-        if (value.typeId() == QMetaType::Double || value.typeId() == QMetaType::Float) {
-            return QString::number(value.toDouble(), 'f', decimals_);
+    void initStyleOption(QStyleOptionViewItem* option, const QModelIndex& index) const override {
+        QStyledItemDelegate::initStyleOption(option, index);
+        option->displayAlignment = Qt::AlignRight | Qt::AlignVCenter;
+    }
+};
+
+// 结果表的排序口径：数值列按数值比，其余按基类的文本比较。
+//
+// 迁到 model/view 之后单元格文本是格式化后的字符串，直接交给基类会把 "10" 排在
+// "9" 前面（这是以前真出过的 bug）。QTableWidget 时代数值列以 double/int 存进
+// DisplayRole，QVariant 比较天然是数值序；现在得在这里按列补回来。
+// 列号与 SetupUi 的列定义一一对应（表头带单位/小数位，认列号比认文本可靠）。
+class BatchSortProxyModel : public QSortFilterProxyModel {
+public:
+    explicit BatchSortProxyModel(QObject* parent = nullptr) : QSortFilterProxyModel(parent) {
+    }
+
+protected:
+    bool lessThan(const QModelIndex& left, const QModelIndex& right) const override {
+        const int column = left.column();
+        const QVariant left_value = left.data(Qt::DisplayRole);
+        const QVariant right_value = right.data(Qt::DisplayRole);
+        if (column == 2 || column == 8) { // 评分 / 耗时(ms)
+            return left_value.toString().toDouble() < right_value.toString().toDouble();
         }
-        return QStyledItemDelegate::displayText(value, locale);
+        if (column >= 4 && column <= 7) { // 致命 / 错误 / 警告 / 提示
+            return left_value.toString().toInt() < right_value.toString().toInt();
+        }
+        return QSortFilterProxyModel::lessThan(left, right);
     }
-
-private:
-    int decimals_;
 };
 
 } // namespace
@@ -208,8 +198,8 @@ void BatchScanView::SetupUi() {
     batch_layout->addWidget(batch_summary_label_);
 
     // 批量表格筛选：结果一多（几百上千行）"看完再挑"不现实，先把状态/严重度收窄。
-    // 筛选只切可见性（setRowHidden），不动数据 —— 行与 batch_results_ 的绑定
-    // （第一列 item 的 UserRole）因此不受排序/筛选影响。
+    // 筛选交给模型的可见行集合（RecordTableModel::SetFilter），不动数据 —— 行与
+    // batch_results_ 的绑定（BatchRow::result_index）因此不受排序/筛选影响。
     QHBoxLayout* filter_row = new QHBoxLayout();
     filter_row->addWidget(new QLabel(tr("筛选:"), batch_box));
     batch_status_filter_ = new QComboBox(batch_box);
@@ -234,8 +224,33 @@ void BatchScanView::SetupUi() {
     filter_row->addStretch();
     batch_layout->addLayout(filter_row);
 
-    batch_table_ = new QTableWidget(0, BatchTableHeaders().size(), batch_box);
-    batch_table_->setHorizontalHeaderLabels(BatchTableHeaders());
+    // 十列的取值口径留在列定义里：数值列在这里就格式化成显示文本（评分 1 位小数、
+    // 耗时取整，与旧委托一致），排序时的数值比较由 BatchSortProxyModel 按列补回来。
+    using BatchSpec = RecordTableModel<BatchRow>::ColumnSpec;
+    std::vector<BatchSpec> columns;
+    auto add_column = [&columns](const QString& header, std::function<QString(const BatchRow&)> text) {
+        columns.push_back({header, std::move(text), nullptr, nullptr, nullptr});
+    };
+    add_column(tr("文件"), [](const BatchRow& row) { return row.cells.path; });
+    add_column(tr("状态"), [](const BatchRow& row) { return row.cells.status; });
+    add_column(tr("评分"), [](const BatchRow& row) { return QString::number(row.cells.score, 'f', 1); });
+    add_column(tr("结论"), [](const BatchRow& row) { return row.cells.verdict; });
+    add_column(tr("致命"), [](const BatchRow& row) { return QString::number(row.cells.critical); });
+    add_column(tr("错误"), [](const BatchRow& row) { return QString::number(row.cells.error_count); });
+    add_column(tr("警告"), [](const BatchRow& row) { return QString::number(row.cells.warning); });
+    add_column(tr("提示"), [](const BatchRow& row) { return QString::number(row.cells.info); });
+    add_column(tr("耗时(ms)"), [](const BatchRow& row) { return QString::number(row.cells.elapsed_ms, 'f', 0); });
+    add_column(tr("输出"), [](const BatchRow& row) { return row.cells.output_path; });
+
+    batch_model_ = new RecordTableModel<BatchRow>(std::move(columns), this);
+    batch_proxy_ = new BatchSortProxyModel(this);
+    batch_proxy_->setSourceModel(batch_model_);
+    // 筛选谓词一开始就装上（"全部状态 / 全部严重度"下它恒为真），这样之后只有下拉变化
+    // 时才需要重装，扫描中被筛掉的行也不会先进再被隐藏。
+    ReapplyFilter();
+
+    batch_table_ = new QTableView(batch_box);
+    batch_table_->setModel(batch_proxy_);
     batch_table_->verticalHeader()->setVisible(false);
     batch_table_->setSelectionBehavior(QAbstractItemView::SelectRows);
     batch_table_->setEditTriggers(QAbstractItemView::NoEditTriggers);
@@ -249,10 +264,10 @@ void BatchScanView::SetupUi() {
     // 默认指示是降序（实测）—— 不钉的话扫描一结束行序会莫名倒过来。钉在文件名升序，
     // 用户点过别的表头后指示随之更新，之后的扫描按用户上次的选择排。
     batch_table_->horizontalHeader()->setSortIndicator(0, Qt::AscendingOrder);
-    // 数值列（评分/计数/耗时）按数值排序：数据以 int/double 存 DisplayRole，
-    // 显示由这两个委托格式化，兼顾排序正确性与可读性。
-    batch_table_->setItemDelegateForColumn(2, new DoubleFormatDelegate(1, batch_table_));
-    batch_table_->setItemDelegateForColumn(8, new DoubleFormatDelegate(0, batch_table_));
+    // 数值列（评分/计数/耗时）右对齐：与旧实现逐格 setTextAlignment 的观感一致。
+    auto* numeric_delegate = new NumericAlignDelegate(batch_table_);
+    for (const int column : {2, 4, 5, 6, 7, 8})
+        batch_table_->setItemDelegateForColumn(column, numeric_delegate);
     batch_layout->addWidget(batch_table_);
 
     // 选中行详情：十列表格装不下"为什么失败 / 问题清单"，选中一行在这里展开。
@@ -285,7 +300,9 @@ void BatchScanView::SetupUi() {
             &BatchScanView::OnFilterChanged);
     connect(batch_severity_filter_, QOverload<int>::of(&QComboBox::currentIndexChanged), this,
             &BatchScanView::OnFilterChanged);
-    connect(batch_table_, &QTableWidget::itemSelectionChanged, this, &BatchScanView::OnSelectionChanged);
+    // 选中状态由选择模型发信号（QTableView 没有 QTableWidget::itemSelectionChanged）。
+    connect(batch_table_->selectionModel(), &QItemSelectionModel::selectionChanged, this,
+            &BatchScanView::OnSelectionChanged);
 }
 
 QString BatchScanView::DirectoryText() const {
@@ -306,8 +323,8 @@ BatchScanView::Settings BatchScanView::CurrentSettings() const {
 
 void BatchScanView::BeginScan() {
     batch_results_.clear();
-    if (batch_table_)
-        batch_table_->setRowCount(0);
+    if (batch_model_)
+        batch_model_->Clear();
     if (batch_progress_)
         batch_progress_->setValue(0);
     SetSummaryText(tr("正在扫描目录…"));
@@ -315,19 +332,19 @@ void BatchScanView::BeginScan() {
 }
 
 void BatchScanView::AppendResult(const qc::BatchQcItemResult& item) {
-    if (!batch_table_)
+    if (!batch_model_)
         return;
-    const int row = batch_table_->rowCount();
-    batch_table_->insertRow(row);
     const int result_index = static_cast<int>(batch_results_.size());
     batch_results_.push_back(item);
-    ApplyBatchRow(batch_table_, row, MakeBatchRowCells(item), result_index);
-    // 扫描中也要遵守当前筛选 —— 否则"只看出问题的"会漏进干净行
-    batch_table_->setRowHidden(row, !RowVisible(item));
+    // 一次一条：上层的完成回调本来就是逐条进 UI 线程（见 RunBatch 的 PostUiUpdate），
+    // 攒批没有收益；增量插入只通知视图新增的这一行。
+    batch_model_->AppendRecords({BatchRow{MakeBatchRowCells(item), result_index}});
 }
 
 int BatchScanView::RowCount() const {
-    return batch_table_ ? batch_table_->rowCount() : 0;
+    // 已追加的条数，与旧 QTableWidget::rowCount 同义（**不是**筛选后的可见行数）——
+    // 面板用它算进度。
+    return batch_model_ ? static_cast<int>(batch_model_->record_count()) : 0;
 }
 
 void BatchScanView::SetProgress(int finished, int total) {
@@ -370,8 +387,18 @@ void BatchScanView::SetBusy(bool busy) {
         rerun_failed_button_->setEnabled(!busy && HasFailedResults());
     // 排序随扫描状态切换：扫描中关掉（每插一行整表重排一次，几百个文件能卡死界面），
     // 结束后打开（打开时会按当前排序指示立即排一次，用户也可再点表头改排法）。
-    if (batch_table_)
-        batch_table_->setSortingEnabled(!busy);
+    if (batch_table_ && batch_proxy_) {
+        if (busy) {
+            batch_table_->setSortingEnabled(false);
+            // 只关表的排序开关不够：代理还在按上一次的列动态排序，所以显式 sort(-1)
+            // 恢复源顺序（= 追加顺序），并关掉动态排序避免插入时又排一次。
+            batch_proxy_->setDynamicSortFilter(false);
+            batch_proxy_->sort(-1);
+        } else {
+            batch_table_->setSortingEnabled(true);
+            batch_proxy_->setDynamicSortFilter(true);
+        }
+    }
 }
 
 bool BatchScanView::HasFailedResults() const {
@@ -462,38 +489,27 @@ bool BatchScanView::RowVisible(const qc::BatchQcItemResult& item) const {
            BatchMatchesSeverityFilter(batch_severity_filter_->currentData().toInt(), item);
 }
 
+bool BatchScanView::RowVisibleAt(int result_index) const {
+    if (result_index < 0 || result_index >= static_cast<int>(batch_results_.size()))
+        return false;
+    return RowVisible(batch_results_[static_cast<std::size_t>(result_index)]);
+}
+
 void BatchScanView::OnFilterChanged() {
     ReapplyFilter();
 }
 
 void BatchScanView::ReapplyFilter() {
-    if (!batch_table_)
+    if (!batch_model_)
         return;
-    // 批量动辄几百上千行，逐行 setRowHidden 每行都会触发一次视口重算/重绘。
-    // 整段关掉更新，最后一次重绘即可 —— 用户感知是"筛选立刻生效"而不是逐行闪。
-    const bool was_updates_enabled = batch_table_->updatesEnabled();
-    batch_table_->setUpdatesEnabled(false);
-    for (int row = 0; row < batch_table_->rowCount(); ++row) {
-        QTableWidgetItem* first = batch_table_->item(row, 0);
-        if (!first)
-            continue;
-        const int index = first->data(Qt::UserRole).toInt();
-        if (index < 0 || index >= static_cast<int>(batch_results_.size()))
-            continue;
-        batch_table_->setRowHidden(row, !RowVisible(batch_results_[index]));
-    }
-    batch_table_->setUpdatesEnabled(was_updates_enabled);
-    // 当前选中行可能被筛掉：selection 不会自动清，详情留着会让人以为选的还是它。
-    // setCurrentItem(nullptr) 只清当前索引、不一定清选择范围，直接走 selectionModel。
-    if (QTableWidgetItem* current = batch_table_->currentItem()) {
-        if (batch_table_->isRowHidden(current->row())) {
-            batch_table_->selectionModel()->clearSelection();
-        }
-    }
+    // 筛选整表 reset 一次算完可见行，不再逐行 setRowHidden（旧实现每行一次视口重算，
+    // 几百上千行时切换下拉会看见逐行闪）。reset 会清掉选择 —— 旧实现里"当前选中行
+    // 被筛掉就清空选择"由此天然成立，不需要额外代码。
+    batch_model_->SetFilter([this](const BatchRow& row) { return RowVisibleAt(row.result_index); });
 }
 
 void BatchScanView::OnSelectionChanged() {
-    if (!batch_table_ || !batch_detail_)
+    if (!batch_table_ || !batch_model_ || !batch_proxy_ || !batch_detail_)
         return;
     // 先回到"未选中"态：下面只有真的定位到一条结果时才会把详情和按钮填回来。
     if (open_report_button_) {
@@ -504,22 +520,19 @@ void BatchScanView::OnSelectionChanged() {
         compare_current_button_->setEnabled(false);
         compare_current_button_->setProperty("comparePath", QString());
     }
-    const QList<QTableWidgetItem*> selected = batch_table_->selectedItems();
+    const QItemSelectionModel* selection = batch_table_->selectionModel();
+    const QModelIndexList selected = selection ? selection->selectedRows() : QModelIndexList();
     if (selected.isEmpty()) {
         ResetDetail();
         return;
     }
-    QTableWidgetItem* first = batch_table_->item(selected.first()->row(), 0);
-    if (!first) {
+    // 视图行号是代理行，必须先映射回源行再取记录 —— 排序/筛选之后两者的行号不一致。
+    const BatchRow* row = batch_model_->RecordAt(batch_proxy_->mapToSource(selected.first()).row());
+    if (!row || row->result_index < 0 || row->result_index >= static_cast<int>(batch_results_.size())) {
         ResetDetail();
         return;
     }
-    const int index = first->data(Qt::UserRole).toInt();
-    if (index < 0 || index >= static_cast<int>(batch_results_.size())) {
-        ResetDetail();
-        return;
-    }
-    ShowDetail(index);
+    ShowDetail(row->result_index);
 }
 
 void BatchScanView::ShowDetail(int result_index) {
