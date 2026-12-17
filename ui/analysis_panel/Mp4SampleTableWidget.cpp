@@ -130,13 +130,49 @@ void Mp4SampleTableWidget::SetupUi() {
     issue_table_->verticalHeader()->setVisible(false);
     bottom->addTab(issue_table_, tr("一致性问题"));
 
-    fragment_table_ = new QTableWidget(0, 8, bottom);
-    fragment_table_->setHorizontalHeaderLabels(
-        {tr("#"), tr("序号"), tr("Track"), tr("偏移"), tr("tfdt"), tr("时长"), tr("样本数"), tr("字节数")});
+    // 分片表同样走 model/view：分片数是"时长 ÷ 分片长度"，长节目可达数千条，
+    // 逐格建 QTableWidgetItem 是最容易忽略的那笔内存（8 列 = 8×N 个堆对象）。
+    using FragmentSpec = RecordTableModel<FragmentRow>::ColumnSpec;
+    auto fragment_background = [](const FragmentRow& row) { return row.incomplete ? QColor("#5C4A1F") : QColor(); };
+    auto fragment_tooltip = [](const FragmentRow& row) {
+        return row.incomplete ? tr("分片缺少 tfdt 或数据偏移信息，样本定位不可信") : QString();
+    };
+    std::vector<FragmentSpec> fragment_columns;
+    auto add_fragment_column = [&fragment_columns, &fragment_background, &fragment_tooltip](
+                                   const QString& header, std::function<QString(const FragmentRow&)> text) {
+        fragment_columns.push_back({header, std::move(text), nullptr, fragment_background, fragment_tooltip});
+    };
+    add_fragment_column(tr("#"), [](const FragmentRow& row) { return QString::number(row.fragment->index); });
+    add_fragment_column(tr("序号"),
+                        [](const FragmentRow& row) { return QString::number(row.fragment->sequence_number); });
+    add_fragment_column(tr("Track"), [](const FragmentRow& row) { return QString::number(row.fragment->track_id); });
+    add_fragment_column(tr("偏移"), [](const FragmentRow& row) {
+        return QString("0x%1").arg(static_cast<quint64>(row.fragment->offset), 0, 16);
+    });
+    add_fragment_column(tr("tfdt"), [](const FragmentRow& row) {
+        return row.fragment->has_tfdt ? QString::number(static_cast<quint64>(row.fragment->base_media_decode_time))
+                                      : tr("缺失");
+    });
+    add_fragment_column(tr("时长"), [](const FragmentRow& row) {
+        const quint64 duration = static_cast<quint64>(row.fragment->duration);
+        return row.timescale > 0 ? QString("%1 (%2 s)")
+                                       .arg(QString::number(duration))
+                                       .arg(QString::number(static_cast<double>(duration) / row.timescale, 'f', 3))
+                                 : QString::number(duration);
+    });
+    add_fragment_column(tr("样本数"),
+                        [](const FragmentRow& row) { return QString::number(row.fragment->sample_count); });
+    add_fragment_column(tr("字节数"), [](const FragmentRow& row) {
+        return QString::number(static_cast<quint64>(row.fragment->total_size));
+    });
+
+    fragment_model_ = new RecordTableModel<FragmentRow>(std::move(fragment_columns), this);
+    fragment_table_ = new QTableView(bottom);
+    fragment_table_->setModel(fragment_model_);
     fragment_table_->horizontalHeader()->setStretchLastSection(true);
     fragment_table_->setEditTriggers(QAbstractItemView::NoEditTriggers);
     fragment_table_->setAlternatingRowColors(true);
-    fragment_table_->verticalHeader()->setVisible(false);
+    fragment_table_->setSelectionBehavior(QAbstractItemView::SelectRows);
     bottom->addTab(fragment_table_, tr("分片 (moof)"));
 
     QSplitter* splitter = new QSplitter(Qt::Vertical, this);
@@ -361,39 +397,34 @@ void Mp4SampleTableWidget::RebuildIssueTable() {
 }
 
 void Mp4SampleTableWidget::RebuildFragmentTable() {
-    fragment_table_->setRowCount(0);
+    if (fragment_table_ == nullptr || fragment_model_ == nullptr)
+        return;
+    fragment_model_->Clear();
     if (!samples_.valid || samples_.fragments.empty())
         return;
 
-    int row = 0;
+    std::vector<FragmentRow> rows;
+    rows.reserve(samples_.fragments.size());
     for (const auto& f : samples_.fragments) {
-        fragment_table_->insertRow(row);
-        auto set = [&](int col, const QString& text) {
-            fragment_table_->setItem(row, col, new QTableWidgetItem(text));
-        };
+        FragmentRow row;
+        row.fragment = &f;
         const model::Mp4TrackSampleTable* track = samples_.FindTrack(f.track_id);
-        const uint32_t ts = track ? track->media_timescale : samples_.movie_timescale;
-        set(0, QString::number(f.index));
-        set(1, QString::number(f.sequence_number));
-        set(2, QString::number(f.track_id));
-        set(3, QString("0x%1").arg(static_cast<quint64>(f.offset), 0, 16));
-        set(4, f.has_tfdt ? QString::number(static_cast<quint64>(f.base_media_decode_time)) : tr("缺失"));
-        set(5, ts > 0 ? QString("%1 (%2 s)")
-                            .arg(QString::number(static_cast<quint64>(f.duration)))
-                            .arg(QString::number(static_cast<double>(f.duration) / ts, 'f', 3))
-                      : QString::number(static_cast<quint64>(f.duration)));
-        set(6, QString::number(f.sample_count));
-        set(7, QString::number(static_cast<quint64>(f.total_size)));
-        if (!f.has_tfdt || (!f.base_data_offset_present && !f.default_base_is_moof && !f.trun_data_offset_present)) {
-            for (int c = 0; c < fragment_table_->columnCount(); ++c) {
-                if (auto* item = fragment_table_->item(row, c)) {
-                    item->setBackground(QColor("#5C4A1F"));
-                }
-            }
-        }
-        ++row;
+        row.timescale = track ? track->media_timescale : samples_.movie_timescale;
+        row.incomplete =
+            !f.has_tfdt || (!f.base_data_offset_present && !f.default_base_is_moof && !f.trun_data_offset_present);
+        rows.push_back(row);
     }
-    fragment_table_->resizeColumnsToContents();
+    fragment_model_->AppendRecords(std::move(rows));
+
+    // 与样本表同口径：行数多时 resizeColumnsToContents 会逐行算文本宽度，改固定列宽。
+    if (fragment_model_->rowCount() <= 1000) {
+        fragment_table_->resizeColumnsToContents();
+    } else {
+        static const int kColumnWidths[] = {60, 70, 70, 110, 110, 110, 80, 100};
+        for (int c = 0; c < fragment_model_->columnCount() && c < 8; ++c) {
+            fragment_table_->setColumnWidth(c, kColumnWidths[c]);
+        }
+    }
 }
 
 void Mp4SampleTableWidget::OnTrackChanged(int) {

@@ -39,6 +39,7 @@ using videoeye::model::EbmlAnalysisResult;
 using videoeye::model::EbmlCueEntry;
 using videoeye::model::EbmlTrackInfo;
 using videoeye::model::Mp4BoxAnalysisResult;
+using videoeye::model::Mp4FragmentInfo;
 using videoeye::model::Mp4Sample;
 using videoeye::model::Mp4SampleTableResult;
 using videoeye::model::Mp4TrackSampleTable;
@@ -351,6 +352,59 @@ TEST(ContainerStructurePageTests, SampleTableUsesModelView) {
     EXPECT_EQ(model->data(model->index(0, 1), Qt::DisplayRole).toString(), QStringLiteral("0x200"));
     // 正常样本不设底色
     EXPECT_FALSE(model->data(model->index(0, 0), Qt::BackgroundRole).isValid());
+}
+
+// 分片表（moof）也走 model/view：分片数随切片时长线性涨，长节目可达数千条。
+// 这里钉住列数、首行文本与「缺 tfdt/偏移」的整行底色（旧实现是逐格 setItem）。
+TEST(ContainerStructurePageTests, FragmentTableUsesModelView) {
+    EnsureApp();
+    ContainerStructurePage page(/*feature_checked=*/true);
+    page.SetResult(MakeInvalidResult());
+
+    Mp4SampleTableResult samples = MakeSampleTable();
+    samples.fragmented = true;
+    Mp4FragmentInfo complete;
+    complete.index = 0;
+    complete.sequence_number = 7;
+    complete.track_id = 5;
+    complete.offset = 0x300;
+    complete.has_tfdt = true;
+    complete.base_media_decode_time = 0;
+    complete.duration = 1024;
+    complete.sample_count = 12;
+    complete.total_size = 4096;
+    complete.base_data_offset_present = true;
+    samples.fragments.push_back(complete);
+    Mp4FragmentInfo incomplete; // 缺 tfdt 与数据偏移：整行标底色
+    incomplete.index = 1;
+    incomplete.sequence_number = 8;
+    incomplete.track_id = 5;
+    incomplete.duration = 1024;
+    samples.fragments.push_back(incomplete);
+    page.ApplySampleTable(samples);
+
+    QTableView* fragment = nullptr;
+    for (QTableView* view : page.findChildren<QTableView*>()) {
+        QAbstractItemModel* model = view->model();
+        if (model != nullptr &&
+            model->headerData(1, Qt::Horizontal, Qt::DisplayRole).toString() == QStringLiteral("序号")) {
+            fragment = view;
+            break;
+        }
+    }
+    ASSERT_NE(fragment, nullptr);
+    QAbstractItemModel* model = fragment->model();
+    EXPECT_EQ(model->rowCount(), 2);
+    EXPECT_EQ(model->columnCount(), 8);
+    EXPECT_EQ(model->data(model->index(0, 0), Qt::DisplayRole).toString(), QStringLiteral("0"));
+    EXPECT_EQ(model->data(model->index(0, 1), Qt::DisplayRole).toString(), QStringLiteral("7"));
+    EXPECT_EQ(model->data(model->index(0, 3), Qt::DisplayRole).toString(), QStringLiteral("0x300"));
+    EXPECT_EQ(model->data(model->index(0, 4), Qt::DisplayRole).toString(), QStringLiteral("0"));
+    // 时间换算按轨道 timescale（44100）：1024 / 44100 ≈ 0.023 s
+    EXPECT_EQ(model->data(model->index(0, 5), Qt::DisplayRole).toString(), QStringLiteral("1024 (0.023 s)"));
+    EXPECT_EQ(model->data(model->index(0, 6), Qt::DisplayRole).toString(), QStringLiteral("12"));
+    EXPECT_FALSE(model->data(model->index(0, 0), Qt::BackgroundRole).isValid());
+    EXPECT_TRUE(model->data(model->index(1, 0), Qt::BackgroundRole).isValid());
 }
 
 // 「启用分析」开关初始态跟随构造参数，点击发出 FeatureToggled(true)。

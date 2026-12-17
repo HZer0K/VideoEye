@@ -65,6 +65,14 @@ private:
         QString problems; // 异常原因（空串 = 正常行）
     };
 
+    // 分片表的一行：同样只存指针 + 两个派生值（分片数随切片时长线性涨，
+    // 长节目里可达数千条，逐格建 item 是最容易被忽略的那笔内存）。
+    struct FragmentRow {
+        const model::Mp4FragmentInfo* fragment = nullptr;
+        uint32_t timescale = 0;
+        bool incomplete = false; // 缺 tfdt / 数据偏移：整行标底色
+    };
+
     void SetupUi();
     void UpdateSummary();
     void RebuildSampleTable();
@@ -80,7 +88,8 @@ private:
     QTableView* sample_table_ = nullptr;
     RecordTableModel<SampleRow>* sample_model_ = nullptr;
     QTableWidget* issue_table_ = nullptr;
-    QTableWidget* fragment_table_ = nullptr;
+    QTableView* fragment_table_ = nullptr;
+    RecordTableModel<FragmentRow>* fragment_model_ = nullptr;
 
     model::Mp4SampleTableResult samples_;
     QString focus_box_; // 结构树点击的 box 名（"" = 不过滤）
