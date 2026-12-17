@@ -48,11 +48,13 @@ inline constexpr std::size_t kDefaultMaxRecordCount = 100000;
 template <typename Record>
 class RecordTableModel : public QAbstractTableModel {
 public:
-    // 一列的定义。foreground 可为空（不染色）。
+    // 一列的定义。foreground / background / tooltip 可为空（分别表示不染色、不设底色、无提示）。
     struct ColumnSpec {
         QString header;
         std::function<QString(const Record&)> text;
         std::function<QColor(const Record&)> foreground;
+        std::function<QColor(const Record&)> background;
+        std::function<QString(const Record&)> tooltip;
     };
 
     explicit RecordTableModel(std::vector<ColumnSpec> columns, QObject* parent = nullptr)
@@ -92,6 +94,20 @@ public:
                 return QVariant();
             const QColor color = getter(record);
             return color.isValid() ? QVariant(color) : QVariant();
+        }
+        case Qt::BackgroundRole: {
+            const auto& getter = columns_[static_cast<std::size_t>(column)].background;
+            if (!getter)
+                return QVariant();
+            const QColor color = getter(record);
+            return color.isValid() ? QVariant(color) : QVariant();
+        }
+        case Qt::ToolTipRole: {
+            const auto& getter = columns_[static_cast<std::size_t>(column)].tooltip;
+            if (!getter)
+                return QVariant();
+            const QString text = getter(record);
+            return text.isEmpty() ? QVariant() : QVariant(text);
         }
         default:
             return QVariant();
@@ -184,6 +200,14 @@ public:
         records_.clear();
         visible_.clear();
         endResetModel();
+    }
+
+    // 让视图重新向 data() 取值：列定义里的着色/提示依赖模型外部状态（如结构树联动
+    // 的高亮列）时，状态变了要显式通知，否则界面停在旧颜色上。
+    void RefreshAll() {
+        if (records_.empty())
+            return;
+        emit dataChanged(index(0, 0), index(rowCount() - 1, columnCount() - 1));
     }
 
     // ---- 筛选 ----

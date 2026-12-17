@@ -16,10 +16,15 @@
 #include <QComboBox>
 #include <QLabel>
 #include <QPushButton>
+#include <QTableView>
 #include <QTableWidget>
+#include <QVector>
+
+#include <cstdint>
 
 #include "core/domain/model/ContainerStructureInfo.h"
 #include "core/domain/model/Mp4ConsistencyIssue.h"
+#include "ui/analysis_panel/RecordTableModel.h"
 
 namespace videoeye {
 namespace ui {
@@ -50,17 +55,30 @@ public:
     void OnExportCsv();
 
 private:
+    // 样本表的一行：只存指向样本的指针 + 两个派生标记。
+    // 9 列文本在 data() 里现算 —— 5000 行不再意味着 45000 个 QTableWidgetItem。
+    struct SampleRow {
+        const model::Mp4Sample* sample = nullptr;
+        uint32_t timescale = 0;
+        bool error = false;
+        bool warn = false;
+        QString problems; // 异常原因（空串 = 正常行）
+    };
+
     void SetupUi();
     void UpdateSummary();
     void RebuildSampleTable();
     void RebuildIssueTable();
     void RebuildFragmentTable();
     void OnTrackChanged(int index);
+    // 结构树联动要染色的列（stts/ctts/stsz/stsc/stco/stss 各自不同）
+    QVector<int> FocusColumns() const;
 
     QComboBox* track_combo_ = nullptr;
     QLabel* summary_label_ = nullptr;
     QLabel* focus_label_ = nullptr;
-    QTableWidget* sample_table_ = nullptr;
+    QTableView* sample_table_ = nullptr;
+    RecordTableModel<SampleRow>* sample_model_ = nullptr;
     QTableWidget* issue_table_ = nullptr;
     QTableWidget* fragment_table_ = nullptr;
 

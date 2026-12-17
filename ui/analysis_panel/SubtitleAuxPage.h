@@ -11,9 +11,11 @@
 
 #include <QCheckBox>
 #include <QComboBox>
+#include <QHash>
 #include <QLabel>
 #include <QPushButton>
 #include <QTabWidget>
+#include <QTableView>
 #include <QTableWidget>
 
 #include <memory>
@@ -21,6 +23,7 @@
 #include "core/domain/model/AnalysisOptions.h"
 #include "core/domain/model/AnalysisResult.h"
 #include "core/domain/model/QcRule.h"
+#include "ui/analysis_panel/RecordTableModel.h"
 #include "ui/analysis_panel/ScanClient.h"
 #include "ui/charts/MetricChartWidget.h"
 
@@ -61,6 +64,12 @@ signals:
     void SeekRequested(double seconds);
 
 private:
+    // cue 表的行：只存指向结果里 cue 的指针。单元格文本在 data() 里现算，
+    // 内存只跟 cue 条数走 —— 几万条 cue 时不再每格一个 QTableWidgetItem。
+    struct CueRow {
+        const model::SubtitleCue* cue = nullptr;
+    };
+
     void SetupUi();
     void OnStartAnalysis();
     void OnCancelAnalysis();
@@ -76,7 +85,9 @@ private:
     void RebuildScte35Table();
     void RebuildMetadataTable();
     void UpdateScte35MarkerChart();
-    void OnCueRowActivated(int row);
+    void OnCueRowActivated(const QModelIndex& index);
+    // 该 cue 挂了哪些问题（"、" 连接）；没有问题时返回空串。
+    QString CueProblemText(const model::SubtitleCue& cue) const;
     void OnExportSubtitleCsv();
     void OnExportTimecodeCsv();
     void OnExportScte35Csv();
@@ -99,7 +110,12 @@ private:
     QComboBox* stream_combo_ = nullptr;
     QCheckBox* issues_only_check_ = nullptr;
     QTableWidget* stream_table_ = nullptr;
-    QTableWidget* cue_table_ = nullptr;
+    // cue 表是唯一随素材增长的大表（一条 cue 一行，长片可达数万条）：
+    // 走 model/view，过滤切换只改可见行，不再逐格建 QTableWidgetItem。
+    QTableView* cue_table_ = nullptr;
+    RecordTableModel<CueRow>* cue_model_ = nullptr;
+    // 问题按 cue 归拢：key = (流号 << 32) | cue 序号。
+    QHash<qint64, QString> cue_issue_names_;
     QTableWidget* timecode_table_ = nullptr;
     QTableWidget* chapter_table_ = nullptr;
     QTableWidget* aux_stream_table_ = nullptr;

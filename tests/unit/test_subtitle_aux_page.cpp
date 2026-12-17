@@ -21,6 +21,7 @@
 #include <QMetaObject>
 #include <QPushButton>
 #include <QTabWidget>
+#include <QTableView>
 #include <QTableWidget>
 
 #include <memory>
@@ -85,6 +86,40 @@ QTableWidget* TableInTab(QWidget* root, int tab_index, const QString& first_head
     return nullptr;
 }
 
+// 大表（字幕 cue）已经迁到 model/view：按模型的第 0 列表头找 QTableView。
+// 注意 QTableWidget 本身派生自 QTableView，findChildren 两者都会命中，
+// 所以必须再用表头区分。
+QTableView* ViewInTab(QWidget* root, int tab_index, const QString& first_header) {
+    auto* tabs = root->findChild<QTabWidget*>();
+    if (tabs == nullptr)
+        return nullptr;
+    QWidget* page = tabs->widget(tab_index);
+    if (page == nullptr)
+        return nullptr;
+    for (QTableView* view : page->findChildren<QTableView*>()) {
+        QAbstractItemModel* model = view->model();
+        if (model != nullptr && model->headerData(0, Qt::Horizontal, Qt::DisplayRole).toString() == first_header)
+            return view;
+    }
+    return nullptr;
+}
+
+int RowCount(const QTableView* view) {
+    return view != nullptr && view->model() != nullptr ? view->model()->rowCount() : 0;
+}
+
+QString Cell(const QTableView* view, int row, int column) {
+    if (view == nullptr || view->model() == nullptr)
+        return QString();
+    return view->model()->data(view->model()->index(row, column), Qt::DisplayRole).toString();
+}
+
+QColor CellBackground(const QTableView* view, int row, int column) {
+    if (view == nullptr || view->model() == nullptr)
+        return QColor();
+    return view->model()->data(view->model()->index(row, column), Qt::BackgroundRole).value<QColor>();
+}
+
 QLabel* FindLabelContaining(QWidget* root, const QString& needle) {
     for (QLabel* label : root->findChildren<QLabel*>()) {
         if (label->text().contains(needle))
@@ -108,6 +143,15 @@ QString Cell(const QTableWidget* table, int row, int column) {
 
 void ClickCell(QTableWidget* table, int row, int column) {
     QMetaObject::invokeMethod(table, "cellDoubleClicked", Qt::DirectConnection, Q_ARG(int, row), Q_ARG(int, column));
+}
+
+// model/view 表的"双击一行"：QTableView 的 doubleClicked 带 QModelIndex。
+// 越界行传无效 index（页面据此不跳转），与旧用例的负行号/越界行语义一致。
+void ClickCell(QTableView* view, int row, int column) {
+    QAbstractItemModel* model = view != nullptr ? view->model() : nullptr;
+    const QModelIndex index =
+        (model != nullptr && row >= 0 && row < model->rowCount()) ? model->index(row, column) : QModelIndex();
+    QMetaObject::invokeMethod(view, "doubleClicked", Qt::DirectConnection, Q_ARG(QModelIndex, index));
 }
 
 // 页面只认 dimensions 表里的 executed（AnalysisResult::DimensionExecuted），
@@ -309,13 +353,13 @@ TEST(SubtitleAuxPageTests, UnanalyzedShowsHintAndEmptyTables) {
     EXPECT_EQ(tabs->tabText(2), QStringLiteral("辅助数据与 SCTE-35"));
     EXPECT_EQ(tabs->tabText(3), QStringLiteral("metadata"));
 
-    QTableWidget* cue = TableInTab(&page, 0, QStringLiteral("#"));
+    QTableView* cue = ViewInTab(&page, 0, QStringLiteral("#"));
     QTableWidget* scte35 = TableInTab(&page, 2, QStringLiteral("#"));
     QTableWidget* metadata = TableInTab(&page, 3, QStringLiteral("作用域"));
     ASSERT_NE(cue, nullptr);
     ASSERT_NE(scte35, nullptr);
     ASSERT_NE(metadata, nullptr);
-    EXPECT_EQ(cue->rowCount(), 0);
+    EXPECT_EQ(RowCount(cue), 0);
     EXPECT_EQ(scte35->rowCount(), 0);
     EXPECT_EQ(metadata->rowCount(), 0);
 
@@ -372,7 +416,7 @@ TEST(SubtitleAuxPageTests, SubtitleTablesAndFilters) {
     EXPECT_EQ(timecode_emits, 0);
 
     QTableWidget* streams = TableInTab(&page, 0, QStringLiteral("流"));
-    QTableWidget* cue = TableInTab(&page, 0, QStringLiteral("#"));
+    QTableView* cue = ViewInTab(&page, 0, QStringLiteral("#"));
     ASSERT_NE(streams, nullptr);
     ASSERT_NE(cue, nullptr);
 
@@ -405,7 +449,7 @@ TEST(SubtitleAuxPageTests, SubtitleTablesAndFilters) {
     EXPECT_TRUE(combo->itemText(1).contains(QStringLiteral("流 2")));
 
     // cue 表：序号从 1 起、时间 3 位小数、问题列取 issue 文案、问题行整行标红
-    ASSERT_EQ(cue->rowCount(), 3);
+    ASSERT_EQ(RowCount(cue), 3);
     EXPECT_EQ(Cell(cue, 0, 0), QStringLiteral("1"));
     EXPECT_EQ(Cell(cue, 0, 1), QStringLiteral("1.250"));
     EXPECT_EQ(Cell(cue, 0, 2), QStringLiteral("3.750"));
@@ -414,31 +458,31 @@ TEST(SubtitleAuxPageTests, SubtitleTablesAndFilters) {
     EXPECT_EQ(Cell(cue, 0, 5), QStringLiteral("zh"));
     EXPECT_EQ(Cell(cue, 0, 6), QString::fromStdString(videoeye::model::ToString(SubtitleIssueType::TooShort)));
     EXPECT_EQ(Cell(cue, 0, 7), QStringLiteral("你好世界"));
-    EXPECT_EQ(cue->item(0, 0)->background().color(), QColor("#5a1f1f"));
+    EXPECT_EQ(CellBackground(cue, 0, 0), QColor("#5a1f1f"));
     EXPECT_EQ(Cell(cue, 1, 6), QString());
     EXPECT_EQ(Cell(cue, 1, 7), QStringLiteral("第二句"));
-    EXPECT_NE(cue->item(1, 0)->background().color(), QColor("#5a1f1f"));
+    EXPECT_NE(CellBackground(cue, 1, 0), QColor("#5a1f1f"));
 
     // 流过滤：只看流 3 -> 只剩图形字幕那条
     combo->setCurrentIndex(2);
-    ASSERT_EQ(cue->rowCount(), 1);
+    ASSERT_EQ(RowCount(cue), 1);
     EXPECT_EQ(Cell(cue, 0, 7), QStringLiteral("(图形)"));
     combo->setCurrentIndex(0);
-    EXPECT_EQ(cue->rowCount(), 3);
+    EXPECT_EQ(RowCount(cue), 3);
 
     // 「只看有问题的」：只有 has_issue 的 cue 留下
     auto* issues_only = page.findChild<QCheckBox*>();
     ASSERT_NE(issues_only, nullptr);
     issues_only->setChecked(true);
-    ASSERT_EQ(cue->rowCount(), 1);
+    ASSERT_EQ(RowCount(cue), 1);
     EXPECT_EQ(Cell(cue, 0, 7), QStringLiteral("你好世界"));
 
     // 两个过滤叠加：流 3 + 只看有问题的 -> 空
     combo->setCurrentIndex(2);
-    EXPECT_EQ(cue->rowCount(), 0);
+    EXPECT_EQ(RowCount(cue), 0);
     combo->setCurrentIndex(0);
     issues_only->setChecked(false);
-    EXPECT_EQ(cue->rowCount(), 3);
+    EXPECT_EQ(RowCount(cue), 3);
 }
 
 // 截断与流级问题：Cue 数要显式标注截断，汇总里给出流级问题数量与截断提示
@@ -471,16 +515,16 @@ TEST(SubtitleAuxPageTests, ClearResultRestoresUnanalyzedState) {
     FillAux(result);
     page.SetResult(std::make_shared<const AnalysisResult>(result));
 
-    QTableWidget* cue = TableInTab(&page, 0, QStringLiteral("#"));
+    QTableView* cue = ViewInTab(&page, 0, QStringLiteral("#"));
     QTableWidget* metadata = TableInTab(&page, 3, QStringLiteral("作用域"));
     ASSERT_NE(cue, nullptr);
     ASSERT_NE(metadata, nullptr);
-    ASSERT_EQ(cue->rowCount(), 3);
+    ASSERT_EQ(RowCount(cue), 3);
     ASSERT_EQ(metadata->rowCount(), 2);
 
     page.ClearResult();
 
-    EXPECT_EQ(cue->rowCount(), 0);
+    EXPECT_EQ(RowCount(cue), 0);
     EXPECT_EQ(metadata->rowCount(), 0);
     auto* combo = page.findChild<QComboBox*>();
     ASSERT_NE(combo, nullptr);
@@ -660,7 +704,7 @@ TEST(SubtitleAuxPageTests, SeekRequestedOnCueRowDoubleClick) {
     FillSubtitle(result);
     page.SetResult(std::make_shared<const AnalysisResult>(result));
 
-    QTableWidget* cue = TableInTab(&page, 0, QStringLiteral("#"));
+    QTableView* cue = ViewInTab(&page, 0, QStringLiteral("#"));
     ASSERT_NE(cue, nullptr);
 
     ClickCell(cue, 1, 0);
@@ -671,7 +715,7 @@ TEST(SubtitleAuxPageTests, SeekRequestedOnCueRowDoubleClick) {
     auto* combo = page.findChild<QComboBox*>();
     ASSERT_NE(combo, nullptr);
     combo->setCurrentIndex(2);
-    ASSERT_EQ(cue->rowCount(), 1);
+    ASSERT_EQ(RowCount(cue), 1);
     ClickCell(cue, 0, 0);
     ASSERT_EQ(seeks.size(), 2u);
     EXPECT_DOUBLE_EQ(seeks[1], 10.0);

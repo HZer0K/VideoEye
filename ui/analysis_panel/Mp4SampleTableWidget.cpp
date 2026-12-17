@@ -23,6 +23,11 @@
 #include <QSplitter>
 #include <QTabWidget>
 
+#include <algorithm>
+#include <functional>
+#include <utility>
+#include <vector>
+
 namespace videoeye {
 namespace ui {
 
@@ -57,9 +62,57 @@ void Mp4SampleTableWidget::SetupUi() {
     summary_label_->setWordWrap(true);
     layout->addWidget(summary_label_);
 
-    sample_table_ = new QTableWidget(0, 9, this);
-    sample_table_->setHorizontalHeaderLabels({tr("#"), tr("偏移"), tr("DTS(s)"), tr("PTS(s)"), tr("ΔCTS(ms)"),
-                                              tr("时长(ms)"), tr("大小(B)"), tr("Chunk"), tr("关键帧")});
+    using SampleSpec = RecordTableModel<SampleRow>::ColumnSpec;
+    // 异常行底色：红=会导致读不到数据/解码错乱，黄=可能影响兼容与体验。
+    auto sample_background = [](const SampleRow& row) {
+        if (row.error)
+            return QColor("#5C1F1F");
+        if (row.warn)
+            return QColor("#5C4A1F");
+        return QColor();
+    };
+    auto sample_tooltip = [](const SampleRow& row) { return row.problems; };
+
+    std::vector<SampleSpec> sample_columns;
+    auto add_column = [this, &sample_columns, &sample_background,
+                       &sample_tooltip](const QString& header, std::function<QString(const SampleRow&)> text) {
+        const int column = static_cast<int>(sample_columns.size());
+        // 结构树联动的高亮列（stts/ctts/...）用蓝色前景，其余列不染色。
+        sample_columns.push_back({header, std::move(text),
+                                  [this, column](const SampleRow&) {
+                                      return FocusColumns().contains(column) ? QColor("#58A6FF") : QColor();
+                                  },
+                                  sample_background, sample_tooltip});
+    };
+    add_column(tr("#"), [](const SampleRow& row) { return QString::number(row.sample->index); });
+    add_column(tr("偏移"), [](const SampleRow& row) {
+        return QString("0x%1").arg(static_cast<quint64>(row.sample->offset), 0, 16);
+    });
+    add_column(tr("DTS(s)"),
+               [](const SampleRow& row) { return QString::number(row.sample->DtsSeconds(row.timescale), 'f', 4); });
+    add_column(tr("PTS(s)"),
+               [](const SampleRow& row) { return QString::number(row.sample->CtsSeconds(row.timescale), 'f', 4); });
+    add_column(tr("ΔCTS(ms)"), [](const SampleRow& row) {
+        return row.timescale > 0
+                   ? QString::number(static_cast<double>(row.sample->cts_delta) * 1000.0 / row.timescale, 'f', 2)
+                   : QString::number(row.sample->cts_delta);
+    });
+    add_column(tr("时长(ms)"), [](const SampleRow& row) {
+        return row.timescale > 0
+                   ? QString::number(static_cast<double>(row.sample->duration) * 1000.0 / row.timescale, 'f', 2)
+                   : QString::number(row.sample->duration);
+    });
+    add_column(tr("大小(B)"),
+               [](const SampleRow& row) { return QString::number(static_cast<quint64>(row.sample->size)); });
+    add_column(tr("Chunk"), [](const SampleRow& row) {
+        return QString("%1.%2").arg(row.sample->chunk_index).arg(row.sample->index_in_chunk);
+    });
+    add_column(tr("关键帧"),
+               [](const SampleRow& row) { return row.sample->keyframe ? QString::fromUtf8("\u2713") : QString(); });
+
+    sample_model_ = new RecordTableModel<SampleRow>(std::move(sample_columns), this);
+    sample_table_ = new QTableView(this);
+    sample_table_->setModel(sample_model_);
     sample_table_->horizontalHeader()->setStretchLastSection(true);
     sample_table_->setEditTriggers(QAbstractItemView::NoEditTriggers);
     sample_table_->setAlternatingRowColors(true);
@@ -176,7 +229,9 @@ void Mp4SampleTableWidget::UpdateSummary() {
 }
 
 void Mp4SampleTableWidget::RebuildSampleTable() {
-    sample_table_->setRowCount(0);
+    if (sample_table_ == nullptr || sample_model_ == nullptr)
+        return;
+    sample_model_->Clear();
     if (!samples_.valid)
         return;
 
@@ -187,121 +242,82 @@ void Mp4SampleTableWidget::RebuildSampleTable() {
     if (track.samples.empty())
         return;
 
-    // 结构树点了 stss 时只看关键帧
+    // 结构树点了 stss 时只看关键帧；过滤交给模型，切换联动只重算可见行。
     const bool keyframe_only = (focus_box_ == "stss");
-    // 结构树联动的列高亮
-    QVector<int> focus_cols;
-    if (focus_box_ == "stts")
-        focus_cols = {2, 5};
-    else if (focus_box_ == "ctts")
-        focus_cols = {3, 4};
-    else if (focus_box_ == "stsz")
-        focus_cols = {6};
-    else if (focus_box_ == "stsc")
-        focus_cols = {7};
-    else if (focus_box_ == "stco" || focus_box_ == "co64")
-        focus_cols = {1, 7};
-    else if (focus_box_ == "stss")
-        focus_cols = {8};
+    sample_model_->SetFilter([keyframe_only](const SampleRow& row) {
+        return !keyframe_only || (row.sample != nullptr && row.sample->keyframe);
+    });
 
-    constexpr int kMaxSampleRows = 5000; // UI 安全上限（样本本身可按 options 截断）
+    constexpr size_t kMaxSampleRows = 5000; // UI 安全上限（样本本身可按 options 截断）
 
-    // 先算出实际要显示多少行，一次性 setRowCount：
-    // 逐行 insertRow 在几千行时是 O(n^2)，实测 5000 行要 200ms+。
-    int visible = 0;
+    std::vector<SampleRow> rows;
+    rows.reserve(std::min(track.samples.size(), kMaxSampleRows));
     for (const auto& s : track.samples) {
-        if (keyframe_only && !s.keyframe)
-            continue;
-        if (visible >= kMaxSampleRows)
-            break;
-        ++visible;
-    }
-    TableBatch table(sample_table_);
-    table.SetRowCount(visible);
-
-    int row = 0;
-    for (const auto& s : track.samples) {
-        if (keyframe_only && !s.keyframe)
-            continue;
-        if (row >= kMaxSampleRows)
+        if (rows.size() >= kMaxSampleRows)
             break;
 
-        auto set = [&](int col, const QString& text) { return table.SetText(row, col, text); };
-        set(0, QString::number(s.index));
-        set(1, QString("0x%1").arg(static_cast<quint64>(s.offset), 0, 16));
-        set(2, QString::number(s.DtsSeconds(track.media_timescale), 'f', 4));
-        set(3, QString::number(s.CtsSeconds(track.media_timescale), 'f', 4));
-        set(4, track.media_timescale > 0
-                   ? QString::number(static_cast<double>(s.cts_delta) * 1000.0 / track.media_timescale, 'f', 2)
-                   : QString::number(s.cts_delta));
-        set(5, track.media_timescale > 0
-                   ? QString::number(static_cast<double>(s.duration) * 1000.0 / track.media_timescale, 'f', 2)
-                   : QString::number(s.duration));
-        set(6, QString::number(static_cast<quint64>(s.size)));
-        set(7, QString("%1.%2").arg(s.chunk_index).arg(s.index_in_chunk));
-        set(8, s.keyframe ? QString::fromUtf8("\u2713") : QString());
+        SampleRow row;
+        row.sample = &s;
+        row.timescale = track.media_timescale;
 
-        // 异常行着色: 红=会导致读不到数据/解码错乱，黄=可能影响兼容与体验
+        // 异常标记: 红=会导致读不到数据/解码错乱，黄=可能影响兼容与体验
         QStringList reasons;
-        bool error_row = false, warn_row = false;
         auto note = [&reasons](const char* text) { reasons << QString::fromUtf8(text); };
         if (s.HasFlag(model::Mp4SampleFlags::kOffsetOutOfRange)) {
-            error_row = true;
+            row.error = true;
             note("偏移越过文件末尾");
         }
         if (s.HasFlag(model::Mp4SampleFlags::kDtsNotMonotonic)) {
-            error_row = true;
+            row.error = true;
             note("DTS 回退");
         }
         if (s.HasFlag(model::Mp4SampleFlags::kNegativeCts)) {
-            warn_row = true;
+            row.warn = true;
             note("合成时间为负");
         }
         if (s.HasFlag(model::Mp4SampleFlags::kZeroSize)) {
-            warn_row = true;
+            row.warn = true;
             note("大小为 0");
         }
         if (s.HasFlag(model::Mp4SampleFlags::kZeroDuration)) {
-            warn_row = true;
+            row.warn = true;
             note("时长为 0");
         }
         if (s.HasFlag(model::Mp4SampleFlags::kChunkDiscontinuity)) {
-            warn_row = true;
+            row.warn = true;
             note("chunk 内偏移不连续");
         }
-
-        if (error_row || warn_row) {
-            const QColor bg = error_row ? QColor("#5C1F1F") : QColor("#5C4A1F");
-            for (int c = 0; c < sample_table_->columnCount(); ++c) {
-                auto* item = sample_table_->item(row, c);
-                if (item)
-                    item->setBackground(bg);
-            }
-            for (int c = 0; c < sample_table_->columnCount(); ++c) {
-                auto* item = sample_table_->item(row, c);
-                if (item)
-                    item->setToolTip(reasons.join(" / "));
-            }
-        }
-        // 结构树联动的高亮列
-        for (int col : focus_cols) {
-            auto* item = sample_table_->item(row, col);
-            if (item)
-                item->setForeground(QColor("#58A6FF"));
-        }
-        ++row;
+        row.problems = reasons.join(" / ");
+        rows.push_back(std::move(row));
     }
+    sample_model_->AppendRecords(std::move(rows));
 
     // resizeColumnsToContents 要逐行算文本宽度 (5000 行 × 9 列 ≈ 300ms),
     // 行数多时改用固定列宽, 把主线程还给用户。
-    if (sample_table_->rowCount() <= 1000) {
+    if (sample_model_->rowCount() <= 1000) {
         sample_table_->resizeColumnsToContents();
     } else {
         static const int kColumnWidths[] = {70, 110, 90, 90, 80, 80, 80, 90, 60};
-        for (int c = 0; c < sample_table_->columnCount() && c < 9; ++c) {
+        for (int c = 0; c < sample_model_->columnCount() && c < 9; ++c) {
             sample_table_->setColumnWidth(c, kColumnWidths[c]);
         }
     }
+}
+
+QVector<int> Mp4SampleTableWidget::FocusColumns() const {
+    if (focus_box_ == "stts")
+        return {2, 5};
+    if (focus_box_ == "ctts")
+        return {3, 4};
+    if (focus_box_ == "stsz")
+        return {6};
+    if (focus_box_ == "stsc")
+        return {7};
+    if (focus_box_ == "stco" || focus_box_ == "co64")
+        return {1, 7};
+    if (focus_box_ == "stss")
+        return {8};
+    return {};
 }
 
 void Mp4SampleTableWidget::RebuildIssueTable() {

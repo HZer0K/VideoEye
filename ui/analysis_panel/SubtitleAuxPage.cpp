@@ -61,6 +61,18 @@ QTableWidget* MakeAuxTable(const QStringList& headers, QWidget* parent) {
     return table;
 }
 
+// model/view 版的同款外观：大表（字幕 cue）用，列定义由 RecordTableModel 提供。
+QTableView* MakeAuxView(QWidget* parent) {
+    QTableView* view = new QTableView(parent);
+    view->setEditTriggers(QAbstractItemView::NoEditTriggers);
+    view->setSelectionBehavior(QAbstractItemView::SelectRows);
+    view->setSelectionMode(QAbstractItemView::SingleSelection);
+    view->setAlternatingRowColors(true);
+    view->verticalHeader()->setVisible(false);
+    view->horizontalHeader()->setStretchLastSection(true);
+    return view;
+}
+
 // CSV 字段转义（与导出报告其它页保持一致：含分隔符/引号/换行才加引号）
 QString AuxCsvField(const QString& text) {
     if (text.contains(',') || text.contains('"') || text.contains('\n')) {
@@ -192,19 +204,63 @@ void SubtitleAuxPage::SetupUi() {
         stream_table_->setMaximumHeight(150);
         pl->addWidget(stream_table_);
 
-        cue_table_ = MakeAuxTable(
-            {tr("#"), tr("开始"), tr("结束"), tr("时长"), tr("字符"), tr("语言"), tr("问题"), tr("文本")}, page);
+        using CueSpec = RecordTableModel<CueRow>::ColumnSpec;
+        // 问题行整行标红，与"诊断与报告"里的问题色一致；没有问题的行不设底色。
+        auto cue_background = [this](const CueRow& row) {
+            return CueProblemText(*row.cue).isEmpty() ? QColor() : QColor("#5a1f1f");
+        };
+        std::vector<CueSpec> cue_columns = {
+            {tr("#"), [](const CueRow& row) { return QString::number(row.cue->index + 1); }, {}, cue_background, {}},
+            {tr("开始"),
+             [](const CueRow& row) { return AuxSecondsText(row.cue->start_seconds); },
+             {},
+             cue_background,
+             {}},
+            {tr("结束"),
+             [](const CueRow& row) { return AuxSecondsText(row.cue->end_seconds); },
+             {},
+             cue_background,
+             {}},
+            {tr("时长"),
+             [](const CueRow& row) {
+                 return row.cue->duration_seconds > 0.0 ? QString::number(row.cue->duration_seconds, 'f', 3)
+                                                        : QStringLiteral("-");
+             },
+             {},
+             cue_background,
+             {}},
+            {tr("字符"),
+             [](const CueRow& row) { return QString::number(row.cue->char_count); },
+             {},
+             cue_background,
+             {}},
+            {tr("语言"),
+             [](const CueRow& row) { return QString::fromStdString(row.cue->language); },
+             {},
+             cue_background,
+             {}},
+            {tr("问题"), [this](const CueRow& row) { return CueProblemText(*row.cue); }, {}, cue_background, {}},
+            {tr("文本"),
+             [](const CueRow& row) { return QString::fromStdString(row.cue->text); },
+             {},
+             cue_background,
+             {}},
+        };
+        cue_model_ = new RecordTableModel<CueRow>(std::move(cue_columns), this);
+        cue_table_ = MakeAuxView(page);
+        cue_table_->setModel(cue_model_);
         cue_table_->setMinimumHeight(240);
         cue_table_->setToolTip(tr("双击一行（或选中后按回车）让播放器跳到该字幕的开始时间"));
         // 用双击而不是单击跳转：单击会同时改变选中行，想看/复制文本时播放头
         // 一跟着跳就没法读了；双击是"确认要看这里"的明确意图。
-        connect(cue_table_, &QTableWidget::cellDoubleClicked, this,
-                [this](int row, int /*column*/) { OnCueRowActivated(row); });
+        connect(cue_table_, &QTableView::doubleClicked, this, &SubtitleAuxPage::OnCueRowActivated);
         for (const int key : {Qt::Key_Return, Qt::Key_Enter}) {
             QShortcut* activate = new QShortcut(QKeySequence(key), cue_table_);
             activate->setContext(Qt::WidgetShortcut);
-            connect(activate, &QShortcut::activated, this,
-                    [this]() { OnCueRowActivated(cue_table_ ? cue_table_->currentRow() : -1); });
+            connect(activate, &QShortcut::activated, this, [this]() {
+                if (cue_table_ != nullptr)
+                    OnCueRowActivated(cue_table_->currentIndex());
+            });
         }
         pl->addWidget(cue_table_, 1);
 
@@ -449,58 +505,54 @@ void SubtitleAuxPage::RebuildSubtitleStreamTable() {
 }
 
 void SubtitleAuxPage::RebuildSubtitleCueTable() {
-    if (cue_table_ == nullptr)
+    if (cue_table_ == nullptr || cue_model_ == nullptr)
         return;
     const model::AnalysisResult& r = *result_;
     const int stream_filter = CurrentSubtitleStreamIndex();
     const bool issues_only = (issues_only_check_ != nullptr) && issues_only_check_->isChecked();
 
-    // 先按条件筛出要展示的 cue，问题按 cue 建一次索引（见 BuildCueIssueIndex）
-    const QHash<qint64, CueIssueText> issue_index = BuildCueIssueIndex(r.subtitle.issues);
-    std::vector<const model::SubtitleCue*> rows;
-    for (const model::SubtitleCue& cue : r.subtitle.cues) {
-        if (stream_filter >= 0 && cue.stream_index != stream_filter)
+    // 问题按 cue 归拢一次：显示列、行底色与 CSV 导出都查这份索引，
+    // 不再"每条 cue 扫一遍全部问题"（长片上是 O(N×M)）。
+    cue_issue_names_.clear();
+    cue_issue_names_.reserve(static_cast<int>(r.subtitle.issues.size()));
+    for (const model::SubtitleIssue& issue : r.subtitle.issues) {
+        if (issue.IsStreamLevel())
             continue;
-        if (issues_only && !cue.has_issue)
-            continue;
-        rows.push_back(&cue);
+        QString& text = cue_issue_names_[CueIssueKey(issue.stream_index, issue.cue_index)];
+        if (!text.isEmpty())
+            text += tr("、");
+        text += QString::fromStdString(model::ToString(issue.type));
     }
 
-    cue_table_->setRowCount(static_cast<int>(rows.size()));
-    for (int row = 0; row < static_cast<int>(rows.size()); ++row) {
-        const model::SubtitleCue& cue = *rows[static_cast<size_t>(row)];
-        // 该 cue 上挂了哪些问题（同一条可能命中多条规则）
-        const CueIssueText problems = issue_index.value(CueIssueKey(cue.stream_index, cue.index));
+    // 过滤条件交给模型：切换流 / 「只看有问题的」只重算可见行，
+    // 不需要把整张表重新造一遍单元格。
+    cue_model_->Clear();
+    cue_model_->SetFilter([stream_filter, issues_only](const CueRow& row) {
+        if (row.cue == nullptr)
+            return false;
+        if (stream_filter >= 0 && row.cue->stream_index != stream_filter)
+            return false;
+        if (issues_only && !row.cue->has_issue)
+            return false;
+        return true;
+    });
 
-        int col = 0;
-        cue_table_->setItem(row, col++, new QTableWidgetItem(QString::number(cue.index + 1)));
-        cue_table_->setItem(row, col++, new QTableWidgetItem(AuxSecondsText(cue.start_seconds)));
-        cue_table_->setItem(row, col++, new QTableWidgetItem(AuxSecondsText(cue.end_seconds)));
-        cue_table_->setItem(row, col++,
-                            new QTableWidgetItem(cue.duration_seconds > 0.0
-                                                     ? QString::number(cue.duration_seconds, 'f', 3)
-                                                     : QStringLiteral("-")));
-        cue_table_->setItem(row, col++, new QTableWidgetItem(QString::number(cue.char_count)));
-        cue_table_->setItem(row, col++, new QTableWidgetItem(QString::fromStdString(cue.language)));
-        cue_table_->setItem(row, col++, new QTableWidgetItem(problems.names.join(tr("、"))));
-        cue_table_->setItem(row, col++, new QTableWidgetItem(QString::fromStdString(cue.text)));
+    std::vector<CueRow> rows;
+    rows.reserve(r.subtitle.cues.size());
+    for (const model::SubtitleCue& cue : r.subtitle.cues)
+        rows.push_back(CueRow{&cue});
+    cue_model_->AppendRecords(std::move(rows));
 
-        if (problems.names.isEmpty())
-            continue;
-        // 有问题的行标红，跟"诊断与报告"里的问题色保持一致
-        QColor tint("#5a1f1f");
-        for (int c = 0; c < cue_table_->columnCount(); ++c) {
-            QTableWidgetItem* item = cue_table_->item(row, c);
-            if (item != nullptr)
-                item->setBackground(tint);
-        }
-    }
     // 只在本次结果第一次填充时量一次列宽：每次切换流过滤器都量是 O(行数) 的
     // 全文宽度计算，几万条 cue 时会明显卡顿。
     if (!cue_columns_sized_) {
         cue_table_->resizeColumnsToContents();
         cue_columns_sized_ = true;
     }
+}
+
+QString SubtitleAuxPage::CueProblemText(const model::SubtitleCue& cue) const {
+    return cue_issue_names_.value(CueIssueKey(cue.stream_index, cue.index));
 }
 
 void SubtitleAuxPage::RebuildTimecodeTable() {
@@ -705,17 +757,15 @@ void SubtitleAuxPage::UpdateScte35MarkerChart() {
     scte35_marker_chart_->update();
 }
 
-void SubtitleAuxPage::OnCueRowActivated(int row) {
-    if (cue_table_ == nullptr || row < 0)
+void SubtitleAuxPage::OnCueRowActivated(const QModelIndex& index) {
+    if (cue_model_ == nullptr || !index.isValid())
         return;
-    QTableWidgetItem* start_item = cue_table_->item(row, 1);
-    if (start_item == nullptr)
+    const CueRow* row = cue_model_->RecordAt(index.row());
+    if (row == nullptr || row->cue == nullptr)
         return;
-    bool ok = false;
-    const double seconds = start_item->text().toDouble(&ok);
-    if (ok && seconds >= 0.0) {
-        emit SeekRequested(seconds);
-    }
+    // 负的开始时间（解析失败的占位）不跳转，与原来按"-"文本解析失败的语义一致。
+    if (row->cue->start_seconds >= 0.0)
+        emit SeekRequested(row->cue->start_seconds);
 }
 
 void SubtitleAuxPage::OnExportSubtitleCsv() {

@@ -89,6 +89,48 @@ TEST(RecordTableModelTest, ForegroundComesFromColumnSpec) {
     EXPECT_FALSE(model.index(3, 1).data(Qt::ForegroundRole).isValid());
 }
 
+// 行底色与 tooltip 也走列适配器：字幕 cue 的"有问题整行标红"与样本表的异常原因
+// 都依赖这两个 role，返回无效 QVariant 才表示"用默认样式"。
+TEST(RecordTableModelTest, BackgroundAndTooltipComeFromColumnSpec) {
+    using Spec = RecordTableModel<Row>::ColumnSpec;
+    std::vector<Spec> columns = {
+        Spec{QStringLiteral("id"),
+             [](const Row& r) { return QString::number(r.id); },
+             {},
+             [](const Row& r) { return r.id < 0 ? QColor("#5a1f1f") : QColor(); },
+             [](const Row& r) { return r.id < 0 ? QStringLiteral("negative") : QString(); }},
+    };
+    RecordTableModel<Row> model(columns);
+    model.AppendRecords({Row{-1, 0}, Row{2, 0}});
+
+    EXPECT_EQ(QColor("#5a1f1f"), model.index(0, 0).data(Qt::BackgroundRole).value<QColor>());
+    EXPECT_FALSE(model.index(1, 0).data(Qt::BackgroundRole).isValid());
+    EXPECT_EQ(QStringLiteral("negative"), model.index(0, 0).data(Qt::ToolTipRole).toString());
+    EXPECT_FALSE(model.index(1, 0).data(Qt::ToolTipRole).isValid());
+}
+
+// 着色/link 联动的列依赖模型外部状态（如结构树当前选中的 box）：
+// 状态变了必须显式 RefreshAll()，否则视图缓存旧颜色。
+TEST(RecordTableModelTest, RefreshAllEmitsDataChangedForEveryCell) {
+    RecordTableModel<Row> model(MakeColumns());
+    model.AppendRecords(MakeRows(0, 2));
+
+    int changed_ranges = 0;
+    QObject::connect(&model, &QAbstractItemModel::dataChanged, &model,
+                     [&changed_ranges](const QModelIndex& top_left, const QModelIndex& bottom_right) {
+                         if (top_left.row() == 0 && top_left.column() == 0 && bottom_right.row() == 1 &&
+                             bottom_right.column() == 1) {
+                             ++changed_ranges;
+                         }
+                     });
+    model.RefreshAll();
+    EXPECT_EQ(1, changed_ranges);
+    // 空模型没有可通知的单元格，也不该发信号
+    model.Clear();
+    model.RefreshAll();
+    EXPECT_EQ(1, changed_ranges);
+}
+
 // ---- 裁剪 ----
 
 TEST(RecordTableModelTest, TrimFrontKeepsTailAndReindexes) {

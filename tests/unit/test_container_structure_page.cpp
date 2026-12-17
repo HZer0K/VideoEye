@@ -14,12 +14,14 @@
 
 #include <gtest/gtest.h>
 
+#include <QAbstractItemModel>
 #include <QApplication>
 #include <QCheckBox>
 #include <QComboBox>
 #include <QLabel>
 #include <QStackedWidget>
 #include <QString>
+#include <QTableView>
 #include <QTableWidget>
 #include <QTreeWidget>
 #include <QWidget>
@@ -283,6 +285,33 @@ TEST(ContainerStructurePageTests, ApplySampleTableRefreshesSampleTables) {
     QComboBox* combo = page.findChild<QComboBox*>();
     ASSERT_TRUE(combo != nullptr);
     EXPECT_EQ(combo->count(), 1); // 1 路样本轨
+}
+
+// 样本表已经迁到 model/view：数据住在模型里，视图按需取文本（不再每格一个 item）。
+// 这里同时钉住列数与首行内容 —— 列定义写错时只会静默少一列/串列。
+TEST(ContainerStructurePageTests, SampleTableUsesModelView) {
+    EnsureApp();
+    ContainerStructurePage page(/*feature_checked=*/true);
+    page.SetResult(MakeInvalidResult());
+    page.ApplySampleTable(MakeSampleTable());
+
+    QTableView* sample = nullptr;
+    for (QTableView* view : page.findChildren<QTableView*>()) {
+        QAbstractItemModel* model = view->model();
+        if (model != nullptr &&
+            model->headerData(1, Qt::Horizontal, Qt::DisplayRole).toString() == QStringLiteral("偏移")) {
+            sample = view;
+            break;
+        }
+    }
+    ASSERT_NE(sample, nullptr);
+    QAbstractItemModel* model = sample->model();
+    EXPECT_EQ(model->rowCount(), 1); // 1 个样本
+    EXPECT_EQ(model->columnCount(), 9);
+    EXPECT_EQ(model->data(model->index(0, 0), Qt::DisplayRole).toString(), QStringLiteral("0"));
+    EXPECT_EQ(model->data(model->index(0, 1), Qt::DisplayRole).toString(), QStringLiteral("0x200"));
+    // 正常样本不设底色
+    EXPECT_FALSE(model->data(model->index(0, 0), Qt::BackgroundRole).isValid());
 }
 
 // 「启用分析」开关初始态跟随构造参数，点击发出 FeatureToggled(true)。
