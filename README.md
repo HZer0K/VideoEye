@@ -148,6 +148,18 @@ flowchart TD
 3. **`core/media` 不依赖 FFmpeg**（video 解码层除外）—— MP4 与 extradata 均为自研解析，可被纯 stdlib 单元测试直接覆盖。
 4. **`core/ffmpeg_io` 是叶子模块** —— 统一 `avformat_open_input` / `av_read_frame` 的中断与超时，让取消能即时生效，不 include 任何 `core/` 层。
 
+**模块目录自带 `CMakeLists.txt`，`add_subdirectory` 顺序 = 依赖方向。** 根文件只放全局配置
+（告警 / PCH / 依赖探测 / 部署 / 安装 / 打包），"这一层有哪些 target、按什么顺序装配"留在各层
+自己的文件里。书写顺序必须与被依赖方一致 —— 根是 `infrastructure → core → ui`，`core/CMakeLists.txt`
+是 `domain → ffmpeg_io → media → analysis → exporter → repair → qt → player → qc → reporting → ffmpeg`：
+
+- 被依赖的 target 先定义，`target_link_libraries` 里的名字在阅读时已经存在，从上到下就是整张依赖图；
+- 新增模块的插入位置本身就是一次依赖评审，想往上游插等于声明"我要反向依赖"，会被
+  `scripts/check_layering.py` 当场拦下。
+
+模块目录内的源文件用 `file(GLOB ... CONFIGURE_DEPENDS)` 收集，**新增 `.cpp` 不需要改 CMake**，
+下一次构建自动纳入该目录的 target；只有新建 target 才需要动 `CMakeLists.txt`（`videoeye_add_module`）。
+
 ## 项目结构
 
 ```
