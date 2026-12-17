@@ -598,16 +598,31 @@ void ContainerStructurePage::SetResult(const model::ContainerStructureResult& re
                 set(9, t.forced ? QString::fromUtf8("\u2713") : "");
             }
             ebml_detail_tabs_->setTabText(0, tr("轨道 (%1)").arg(er.tracks.size()));
-            // Cues 表
-            ebml_cue_table_->setRowCount(er.cues.size());
-            for (int i = 0; i < er.cues.size(); ++i) {
+            // Cues 表：长视频的 Cue 点可达数万条，逐条 setItem 会把主线程卡住。
+            // 与 MP4 box 表同口径：只显示前 kMaxCueTableRows 条，末尾追加一行说明；
+            // 导出走 result_.ebml_detail.cues 全量，不因显示截断而丢数据。
+            constexpr int kMaxCueTableRows = 2000;
+            const int cue_total = static_cast<int>(er.cues.size());
+            const int cue_shown = std::min(cue_total, kMaxCueTableRows);
+            const bool cues_truncated = cue_total > cue_shown;
+            ebml_cue_table_->setRowCount(cue_shown + (cues_truncated ? 1 : 0));
+            for (int i = 0; i < cue_shown; ++i) {
                 const auto& c = er.cues[i];
                 ebml_cue_table_->setItem(i, 0, new QTableWidgetItem(QString::number(i + 1)));
                 ebml_cue_table_->setItem(i, 1, new QTableWidgetItem(QString::number(c.time)));
                 ebml_cue_table_->setItem(i, 2, new QTableWidgetItem(QString::number(c.track_number)));
                 ebml_cue_table_->setItem(i, 3, new QTableWidgetItem(QString("0x%1").arg(c.cluster_position, 0, 16)));
             }
-            ebml_detail_tabs_->setTabText(1, tr("Cues (%1)").arg(er.cues.size()));
+            if (cues_truncated) {
+                auto* tail = new QTableWidgetItem(
+                    tr("… 仅显示前 %1 条（共 %2 条，完整数据请导出查看）").arg(cue_shown).arg(cue_total));
+                QFont tf = tail->font();
+                tf.setItalic(true);
+                tail->setFont(tf);
+                ebml_cue_table_->setItem(cue_shown, 0, tail);
+            }
+            ebml_detail_tabs_->setTabText(1, cues_truncated ? tr("Cues (%1/%2)").arg(cue_shown).arg(cue_total)
+                                                            : tr("Cues (%1)").arg(cue_total));
             // Block 表
             int bn = qMin(static_cast<int>(er.blocks.size()), 500);
             ebml_block_table_->setRowCount(bn);

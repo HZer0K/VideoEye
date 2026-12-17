@@ -21,6 +21,7 @@
 #include <QLabel>
 #include <QStackedWidget>
 #include <QString>
+#include <QTabWidget>
 #include <QTableView>
 #include <QTableWidget>
 #include <QTreeWidget>
@@ -35,6 +36,7 @@ using videoeye::model::ContainerElement;
 using videoeye::model::ContainerFormat;
 using videoeye::model::ContainerStructureResult;
 using videoeye::model::EbmlAnalysisResult;
+using videoeye::model::EbmlCueEntry;
 using videoeye::model::EbmlTrackInfo;
 using videoeye::model::Mp4BoxAnalysisResult;
 using videoeye::model::Mp4Sample;
@@ -239,6 +241,43 @@ TEST(ContainerStructurePageTests, MkvResultShowsEbmlDetailPage) {
 
     EXPECT_TRUE(AnyTableHasRows(&page)); // EBML 轨道表
     EXPECT_TRUE(page.result().valid);
+}
+
+// Cues 表必须有显示上限：长视频的 Cue 点可达数万条，逐条 setItem 会卡住主线程
+// （旧实现 setRowCount(er.cues.size()) 无上限）。截断时标签写明「已显示/总数」，
+// 末尾追加一行说明，完整数据仍可导出。
+TEST(ContainerStructurePageTests, MkvCuesTableIsCappedWithHintRow) {
+    EnsureApp();
+
+    ContainerStructureResult r = MakeMkvResult();
+    constexpr int kCueTotal = 2500;
+    for (int i = 0; i < kCueTotal; ++i) {
+        EbmlCueEntry cue;
+        cue.time = static_cast<uint64_t>(i) * 1000;
+        cue.track_number = 1;
+        cue.cluster_position = static_cast<uint64_t>(i) * 4096;
+        r.ebml_detail.cues.push_back(cue);
+    }
+
+    ContainerStructurePage page(/*feature_checked=*/true);
+    page.SetResult(r);
+
+    QTableWidget* cue_table = nullptr;
+    QString cue_label;
+    for (QTabWidget* tabs : page.findChildren<QTabWidget*>()) {
+        for (int i = 0; i < tabs->count(); ++i) {
+            if (!tabs->tabText(i).startsWith(QStringLiteral("Cues")))
+                continue;
+            cue_table = qobject_cast<QTableWidget*>(tabs->widget(i));
+            cue_label = tabs->tabText(i);
+        }
+    }
+    ASSERT_TRUE(cue_table != nullptr) << "找不到 Cues 表";
+    EXPECT_EQ(cue_label, QStringLiteral("Cues (2000/2500)"));
+    EXPECT_EQ(cue_table->rowCount(), 2001); // 2000 条 + 截断说明行
+    ASSERT_TRUE(cue_table->item(2000, 0) != nullptr);
+    EXPECT_TRUE(cue_table->item(2000, 0)->text().contains(QStringLiteral("共 2500 条")))
+        << cue_table->item(2000, 0)->text().toStdString();
 }
 
 // 无效结果：停在通用信息页(0)，结构树清空。
